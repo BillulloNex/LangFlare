@@ -24,9 +24,9 @@ Dashboard (React, static assets) ──▶ /api/* on the same Worker
 
 ## Sending data
 
-Create a project in the dashboard (**Projects → New project**). You get a public key and a secret key. The ingest endpoint is `https://<your-worker>/api/public/otel/v1/traces`, authenticated with HTTP Basic `public:secret`.
+Create a project in the dashboard (**Projects → New project**). You get a public key and a secret key. The ingest endpoint is `https://trace.beenex.company/api/public/otel/v1/traces`, authenticated with HTTP Basic `public:secret`.
 
-**Langfuse SDKs**: set `LANGFUSE_HOST=https://<your-worker>` and keep the rest.
+**Langfuse SDKs**: set `LANGFUSE_HOST=https://trace.beenex.company` and keep the rest.
 
 **Claude Code** (`~/.claude/settings.json` → `env`):
 
@@ -35,7 +35,7 @@ Create a project in the dashboard (**Projects → New project**). You get a publ
   "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
   "OTEL_TRACES_EXPORTER": "otlp",
   "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
-  "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://<your-worker>/api/public/otel/v1/traces",
+  "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://trace.beenex.company/api/public/otel/v1/traces",
   "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "Authorization=Basic <base64(public:secret)>"
 }
 ```

@@ -6,6 +6,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
   "workers_dev": true,
+  "routes": [{ "pattern": "trace.beenex.company", "custom_domain": true }],
 
   // Dashboard (built by `pnpm run build` into web/dist); API and OTLP paths always hit the Worker.
   "assets": {

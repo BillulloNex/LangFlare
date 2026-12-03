@@ -1,0 +1,811 @@
+/**
+ * One Durable Object per project. It is the source of truth for:
+ *  - recent spans and traces (the "hot window", HOT_DAYS),
+ *  - exact token / cost rollups (kept forever, updated in the same transaction as the span),
+ *  - keyword search (SQLite FTS5).
+ *
+ * Re-delivered spans (queue retries, SDK retries) are detected by span id + content hash,
+ * and a changed span subtracts its old contribution before adding the new one, so totals
+ * never double count.
+ */
+import { DurableObject } from "cloudflare:workers";
+import { intVar, type Env } from "../env";
+import { tokenBuckets } from "../pricing/prices";
+import type { Observation } from "../types";
+import { fnv1a, pack, readableText, unpack, type PackedText } from "./codec";
+
+const HOUR = 3_600_000;
+const DAY = 86_400_000;
+const SCHEMA_VERSION = 1;
+
+type Row = Record<string, SqlStorageValue>;
+
+interface Contribution {
+  hour: number;
+  day: number;
+  model: string;
+  type: string;
+  environment: string;
+  error: number;
+  generation: number;
+  buckets: ReturnType<typeof tokenBuckets>;
+  totalTokens: number;
+  cost: number;
+  dims: [string, string][];
+}
+
+export interface EmbedCandidate {
+  spanId: string;
+  traceId: string;
+  type: string;
+  model: string | null;
+  startTime: number;
+  text: string;
+}
+
+export interface IngestResult {
+  inserted: number;
+  updated: number;
+  unchanged: number;
+  embed: EmbedCandidate[];
+}
+
+export interface TraceQuery {
+  from?: number;
+  to?: number;
+  before?: number;
+  limit?: number;
+  userId?: string;
+  sessionId?: string;
+  name?: string;
+  environment?: string;
+  errorsOnly?: boolean;
+}
+
+export interface RollupQuery {
+  from: number;
+  to: number;
+  bucket: "hour" | "day";
+  groupBy?: "model" | "type" | "environment" | null;
+}
+
+const ROLLUP_COLUMNS = [
+  "observations",
+  "errors",
+  "generations",
+  "input_tokens",
+  "output_tokens",
+  "cache_read_tokens",
+  "cache_write_tokens",
+  "reasoning_tokens",
+  "other_tokens",
+  "total_tokens",
+  "cost",
+] as const;
+
+const OBS_LIGHT_COLUMNS = `span_id, trace_id, parent_span_id, name, type, start_ms, end_ms, completion_start_ms,
+  environment, release, version, trace_name, user_id, session_id, tags, level, status_message, model,
+  model_parameters, usage, cost, cost_source, pricing_tier, total_tokens, total_cost, input_chars, output_chars,
+  service_name, scope_name, sdk_name, is_root`;
+
+function contribution(o: {
+  start_ms: number;
+  model: string | null;
+  type: string;
+  environment: string;
+  level: string;
+  usage: Record<string, number>;
+  total_cost: number;
+  user_id: string | null;
+  session_id: string | null;
+  service_name: string | null;
+  name: string;
+}): Contribution {
+  const buckets = tokenBuckets(o.usage);
+  const dims: [string, string][] = [];
+  if (o.user_id) dims.push(["user", o.user_id]);
+  if (o.session_id) dims.push(["session", o.session_id]);
+  if (o.service_name) dims.push(["service", o.service_name]);
+  if (o.type !== "SPAN") dims.push(["name", `${o.type}:${o.name}`]);
+  return {
+    hour: Math.floor(o.start_ms / HOUR) * HOUR,
+    day: Math.floor(o.start_ms / DAY) * DAY,
+    model: o.model ?? "",
+    type: o.type,
+    environment: o.environment,
+    error: o.level === "ERROR" ? 1 : 0,
+    generation: o.type === "GENERATION" ? 1 : 0,
+    buckets,
+    totalTokens: buckets.total,
+    cost: o.total_cost || 0,
+    dims,
+  };
+}
+
+function parseJson<T>(v: SqlStorageValue | undefined, fallback: T): T {
+  if (typeof v !== "string") return fallback;
+  try {
+    return JSON.parse(v) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function ftsQuery(q: string): string {
+  return q
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, 12)
+    .map((t) => `"${t.replace(/"/g, '""')}"`)
+    .join(" ");
+}
+
+interface TraceRow {
+  trace_id: string;
+  name: string | null;
+  user_id: string | null;
+  session_id: string | null;
+  tags: string[];
+  environment: string | null;
+  release: string | null;
+  start_ms: number;
+  end_ms: number;
+  observation_count: number;
+  generation_count: number;
+  error_count: number;
+  total_tokens: number;
+  total_cost: number;
+  input_preview: string | null;
+  output_preview: string | null;
+  root_span_id: string | null;
+  service_name: string | null;
+  models: string[];
+}
+
+const PREVIEW_CHARS = 2000;
+
+export class ProjectStore extends DurableObject<Env> {
+  private readonly sql: SqlStorage;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    ctx.blockConcurrencyWhile(async () => this.migrate());
+  }
+
+  private migrate(): void {
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)`);
+    const row = this.sql.exec(`SELECT value FROM meta WHERE key = 'schema_version'`).toArray()[0];
+    const version = row ? Number(row.value) : 0;
+    if (version >= SCHEMA_VERSION) return;
+
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS observations (
+        span_id TEXT PRIMARY KEY,
+        trace_id TEXT NOT NULL,
+        parent_span_id TEXT,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL,
+        start_ms REAL NOT NULL,
+        end_ms REAL,
+        completion_start_ms REAL,
+        environment TEXT NOT NULL,
+        release TEXT,
+        version TEXT,
+        trace_name TEXT,
+        user_id TEXT,
+        session_id TEXT,
+        tags TEXT,
+        level TEXT NOT NULL,
+        status_message TEXT,
+        model TEXT,
+        model_parameters TEXT,
+        usage TEXT NOT NULL,
+        cost TEXT NOT NULL,
+        cost_source TEXT,
+        pricing_tier TEXT,
+        total_tokens REAL NOT NULL,
+        total_cost REAL NOT NULL,
+        input TEXT,
+        input_gz BLOB,
+        output TEXT,
+        output_gz BLOB,
+        input_chars INTEGER NOT NULL DEFAULT 0,
+        output_chars INTEGER NOT NULL DEFAULT 0,
+        metadata TEXT,
+        service_name TEXT,
+        scope_name TEXT,
+        sdk_name TEXT,
+        is_root INTEGER NOT NULL,
+        raw_key TEXT,
+        hash TEXT NOT NULL,
+        embedded INTEGER NOT NULL DEFAULT 0,
+        ingested_ms REAL NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS obs_trace ON observations(trace_id, start_ms);
+      CREATE INDEX IF NOT EXISTS obs_start ON observations(start_ms);
+
+      CREATE TABLE IF NOT EXISTS traces (
+        trace_id TEXT PRIMARY KEY,
+        name TEXT,
+        user_id TEXT,
+        session_id TEXT,
+        tags TEXT,
+        environment TEXT,
+        release TEXT,
+        start_ms REAL NOT NULL,
+        end_ms REAL NOT NULL,
+        observation_count INTEGER NOT NULL,
+        generation_count INTEGER NOT NULL,
+        error_count INTEGER NOT NULL,
+        total_tokens REAL NOT NULL,
+        total_cost REAL NOT NULL,
+        input_preview TEXT,
+        output_preview TEXT,
+        root_span_id TEXT,
+        service_name TEXT,
+        models TEXT,
+        updated_ms REAL NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS traces_start ON traces(start_ms);
+      CREATE INDEX IF NOT EXISTS traces_session ON traces(session_id, start_ms);
+      CREATE INDEX IF NOT EXISTS traces_user ON traces(user_id, start_ms);
+
+      CREATE TABLE IF NOT EXISTS rollup_hourly (
+        hour INTEGER NOT NULL,
+        model TEXT NOT NULL,
+        type TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        observations INTEGER NOT NULL DEFAULT 0,
+        errors INTEGER NOT NULL DEFAULT 0,
+        generations INTEGER NOT NULL DEFAULT 0,
+        input_tokens REAL NOT NULL DEFAULT 0,
+        output_tokens REAL NOT NULL DEFAULT 0,
+        cache_read_tokens REAL NOT NULL DEFAULT 0,
+        cache_write_tokens REAL NOT NULL DEFAULT 0,
+        reasoning_tokens REAL NOT NULL DEFAULT 0,
+        other_tokens REAL NOT NULL DEFAULT 0,
+        total_tokens REAL NOT NULL DEFAULT 0,
+        cost REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (hour, model, type, environment)
+      );
+
+      CREATE TABLE IF NOT EXISTS rollup_daily_dim (
+        day INTEGER NOT NULL,
+        dim TEXT NOT NULL,
+        value TEXT NOT NULL,
+        observations INTEGER NOT NULL DEFAULT 0,
+        generations INTEGER NOT NULL DEFAULT 0,
+        errors INTEGER NOT NULL DEFAULT 0,
+        total_tokens REAL NOT NULL DEFAULT 0,
+        cost REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, dim, value)
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS obs_fts USING fts5(name, content, tokenize = 'porter unicode61');
+    `);
+    this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`, String(SCHEMA_VERSION));
+  }
+
+  private setMeta(key: string, value: string): void {
+    this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`, key, value);
+  }
+
+  private getMeta(key: string): string | null {
+    const row = this.sql.exec(`SELECT value FROM meta WHERE key = ?`, key).toArray()[0];
+    return row ? String(row.value) : null;
+  }
+
+  // ---------------------------------------------------------------- ingest
+
+  async ingest(projectId: string, observations: Observation[]): Promise<IngestResult> {
+    if (!this.getMeta("project_id")) this.setMeta("project_id", projectId);
+
+    // Async work (hashing, compression) happens before the synchronous transaction.
+    const prepared = await Promise.all(
+      observations.map(async (o) => {
+        const { rawKey: _r, ingestedAt: _i, ...hashed } = o;
+        const hash = fnv1a(JSON.stringify(hashed));
+        const [input, output] = await Promise.all([pack(o.input), pack(o.output)]);
+        return { o, hash, input, output };
+      }),
+    );
+
+    const result: IngestResult = { inserted: 0, updated: 0, unchanged: 0, embed: [] };
+    const traces = new Map<string, TraceRow>();
+
+    this.ctx.storage.transactionSync(() => {
+      for (const p of prepared) {
+        const r = this.upsertObservation(p.o, p.hash, p.input, p.output, traces);
+        if (r === "unchanged") result.unchanged++;
+        else {
+          if (r === "inserted") result.inserted++;
+          else result.updated++;
+          const candidate = this.embedCandidate(p.o);
+          if (candidate) result.embed.push(candidate);
+        }
+      }
+      for (const t of traces.values()) this.writeTrace(t);
+    });
+
+    if ((await this.ctx.storage.getAlarm()) === null) {
+      await this.ctx.storage.setAlarm(Date.now() + HOUR);
+    }
+    return result;
+  }
+
+  private upsertObservation(
+    o: Observation,
+    hash: string,
+    input: PackedText,
+    output: PackedText,
+    traces: Map<string, TraceRow>,
+  ): "inserted" | "updated" | "unchanged" {
+    const existing = this.sql
+      .exec(
+        `SELECT rowid AS rid, hash, trace_id, type, model, environment, start_ms, end_ms, level, usage, total_cost,
+                total_tokens, user_id, session_id, service_name, name
+         FROM observations WHERE span_id = ?`,
+        o.spanId,
+      )
+      .toArray()[0];
+    if (existing && existing.hash === hash) return "unchanged";
+
+    const trace = this.loadTrace(o.traceId, traces);
+    if (existing) {
+      const old = contribution({
+        start_ms: Number(existing.start_ms),
+        model: (existing.model as string | null) ?? null,
+        type: String(existing.type),
+        environment: String(existing.environment),
+        level: String(existing.level),
+        usage: parseJson<Record<string, number>>(existing.usage, {}),
+        total_cost: Number(existing.total_cost),
+        user_id: (existing.user_id as string | null) ?? null,
+        session_id: (existing.session_id as string | null) ?? null,
+        service_name: (existing.service_name as string | null) ?? null,
+        name: String(existing.name),
+      });
+      this.applyContribution(old, -1);
+      // A span moved to another trace (should not happen) is accounted on the new trace only.
+      if (existing.trace_id === o.traceId) {
+        trace.observation_count -= 1;
+        trace.generation_count -= old.generation;
+        trace.error_count -= old.error;
+        trace.total_tokens -= old.totalTokens;
+        trace.total_cost -= old.cost;
+      }
+    }
+
+    this.sql.exec(
+      `INSERT INTO observations (
+         span_id, trace_id, parent_span_id, name, type, start_ms, end_ms, completion_start_ms, environment, release,
+         version, trace_name, user_id, session_id, tags, level, status_message, model, model_parameters, usage, cost,
+         cost_source, pricing_tier, total_tokens, total_cost, input, input_gz, output, output_gz, input_chars,
+         output_chars, metadata, service_name, scope_name, sdk_name, is_root, raw_key, hash, embedded, ingested_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+       ON CONFLICT(span_id) DO UPDATE SET
+         trace_id = excluded.trace_id, parent_span_id = excluded.parent_span_id, name = excluded.name,
+         type = excluded.type, start_ms = excluded.start_ms, end_ms = excluded.end_ms,
+         completion_start_ms = excluded.completion_start_ms, environment = excluded.environment,
+         release = excluded.release, version = excluded.version, trace_name = excluded.trace_name,
+         user_id = excluded.user_id, session_id = excluded.session_id, tags = excluded.tags, level = excluded.level,
+         status_message = excluded.status_message, model = excluded.model, model_parameters = excluded.model_parameters,
+         usage = excluded.usage, cost = excluded.cost, cost_source = excluded.cost_source,
+         pricing_tier = excluded.pricing_tier, total_tokens = excluded.total_tokens, total_cost = excluded.total_cost,
+         input = excluded.input, input_gz = excluded.input_gz, output = excluded.output, output_gz = excluded.output_gz,
+         input_chars = excluded.input_chars, output_chars = excluded.output_chars, metadata = excluded.metadata,
+         service_name = excluded.service_name, scope_name = excluded.scope_name, sdk_name = excluded.sdk_name,
+         is_root = excluded.is_root, raw_key = excluded.raw_key, hash = excluded.hash, embedded = 0,
+         ingested_ms = excluded.ingested_ms`,
+      o.spanId,
+      o.traceId,
+      o.parentSpanId,
+      o.name,
+      o.type,
+      o.startTime,
+      o.endTime,
+      o.completionStartTime,
+      o.environment,
+      o.release,
+      o.version,
+      o.traceName,
+      o.userId,
+      o.sessionId,
+      o.tags.length ? JSON.stringify(o.tags) : null,
+      o.level,
+      o.statusMessage,
+      o.model,
+      o.modelParameters ? JSON.stringify(o.modelParameters) : null,
+      JSON.stringify(o.usage),
+      JSON.stringify(o.cost),
+      o.costSource,
+      o.pricingTier,
+      o.totalTokens,
+      o.totalCost,
+      input.text,
+      input.gz,
+      output.text,
+      output.gz,
+      o.input?.length ?? 0,
+      o.output?.length ?? 0,
+      JSON.stringify(o.metadata),
+      o.serviceName,
+      o.scopeName,
+      o.sdkName,
+      o.isRoot ? 1 : 0,
+      o.rawKey,
+      hash,
+      o.ingestedAt,
+    );
+
+    const rowid = existing
+      ? Number(existing.rid)
+      : Number(this.sql.exec(`SELECT rowid AS rid FROM observations WHERE span_id = ?`, o.spanId).one().rid);
+    this.indexText(rowid, o, existing !== undefined);
+
+    const next = contribution({
+      start_ms: o.startTime,
+      model: o.model,
+      type: o.type,
+      environment: o.environment,
+      level: o.level,
+      usage: o.usage,
+      total_cost: o.totalCost,
+      user_id: o.userId,
+      session_id: o.sessionId,
+      service_name: o.serviceName,
+      name: o.name,
+    });
+    this.applyContribution(next, 1);
+    this.mergeIntoTrace(trace, o, next);
+    return existing ? "updated" : "inserted";
+  }
+
+  private indexText(rowid: number, o: Observation, replace: boolean): void {
+    if (replace) this.sql.exec(`DELETE FROM obs_fts WHERE rowid = ?`, rowid);
+    let content = "";
+    if (o.type === "GENERATION" || o.type === "AGENT" || o.type === "EMBEDDING") {
+      content = `${readableText(o.input, 16_000, true)}\n${readableText(o.output, 16_000)}`;
+    } else if (o.type === "TOOL") {
+      content = `${readableText(o.input, 4_000)}\n${readableText(o.output, 4_000)}`;
+    }
+    if (o.statusMessage) content += `\n${o.statusMessage}`;
+    if (o.model) content += `\n${o.model}`;
+    this.sql.exec(`INSERT INTO obs_fts (rowid, name, content) VALUES (?, ?, ?)`, rowid, o.name, content.trim());
+  }
+
+  private applyContribution(c: Contribution, sign: 1 | -1): void {
+    const b = c.buckets;
+    const values = [1, c.error, c.generation, b.input, b.output, b.cacheRead, b.cacheWrite, b.reasoning, b.other, c.totalTokens, c.cost].map(
+      (v) => v * sign,
+    );
+    this.sql.exec(
+      `INSERT INTO rollup_hourly (hour, model, type, environment, ${ROLLUP_COLUMNS.join(", ")})
+       VALUES (?, ?, ?, ?, ${ROLLUP_COLUMNS.map(() => "?").join(", ")})
+       ON CONFLICT(hour, model, type, environment) DO UPDATE SET
+       ${ROLLUP_COLUMNS.map((col) => `${col} = ${col} + excluded.${col}`).join(", ")}`,
+      c.hour,
+      c.model,
+      c.type,
+      c.environment,
+      ...values,
+    );
+    for (const [dim, value] of c.dims) {
+      this.sql.exec(
+        `INSERT INTO rollup_daily_dim (day, dim, value, observations, generations, errors, total_tokens, cost)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(day, dim, value) DO UPDATE SET
+           observations = observations + excluded.observations, generations = generations + excluded.generations,
+           errors = errors + excluded.errors, total_tokens = total_tokens + excluded.total_tokens,
+           cost = cost + excluded.cost`,
+        c.day,
+        dim,
+        value,
+        sign,
+        c.generation * sign,
+        c.error * sign,
+        c.totalTokens * sign,
+        c.cost * sign,
+      );
+    }
+  }
+
+  private loadTrace(traceId: string, cache: Map<string, TraceRow>): TraceRow {
+    const cached = cache.get(traceId);
+    if (cached) return cached;
+    const row = this.sql.exec(`SELECT * FROM traces WHERE trace_id = ?`, traceId).toArray()[0];
+    const t: TraceRow = row
+      ? {
+          trace_id: traceId,
+          name: (row.name as string | null) ?? null,
+          user_id: (row.user_id as string | null) ?? null,
+          session_id: (row.session_id as string | null) ?? null,
+          tags: parseJson<string[]>(row.tags, []),
+          environment: (row.environment as string | null) ?? null,
+          release: (row.release as string | null) ?? null,
+          start_ms: Number(row.start_ms),
+          end_ms: Number(row.end_ms),
+          observation_count: Number(row.observation_count),
+          generation_count: Number(row.generation_count),
+          error_count: Number(row.error_count),
+          total_tokens: Number(row.total_tokens),
+          total_cost: Number(row.total_cost),
+          input_preview: (row.input_preview as string | null) ?? null,
+          output_preview: (row.output_preview as string | null) ?? null,
+          root_span_id: (row.root_span_id as string | null) ?? null,
+          service_name: (row.service_name as string | null) ?? null,
+          models: parseJson<string[]>(row.models, []),
+        }
+      : {
+          trace_id: traceId,
+          name: null,
+          user_id: null,
+          session_id: null,
+          tags: [],
+          environment: null,
+          release: null,
+          start_ms: Number.POSITIVE_INFINITY,
+          end_ms: 0,
+          observation_count: 0,
+          generation_count: 0,
+          error_count: 0,
+          total_tokens: 0,
+          total_cost: 0,
+          input_preview: null,
+          output_preview: null,
+          root_span_id: null,
+          service_name: null,
+          models: [],
+        };
+    cache.set(traceId, t);
+    return t;
+  }
+
+  private mergeIntoTrace(t: TraceRow, o: Observation, c: Contribution): void {
+    t.observation_count += 1;
+    t.generation_count += c.generation;
+    t.error_count += c.error;
+    t.total_tokens += c.totalTokens;
+    t.total_cost += c.cost;
+    t.start_ms = Math.min(t.start_ms, o.startTime);
+    t.end_ms = Math.max(t.end_ms, o.endTime ?? o.startTime);
+    if (o.traceName) t.name = o.traceName;
+    else if (!t.name && o.isRoot) t.name = o.name;
+    t.user_id ??= o.userId;
+    t.session_id ??= o.sessionId;
+    if (!t.environment || (t.environment === "default" && o.environment !== "default")) t.environment = o.environment;
+    t.release ??= o.release;
+    t.service_name ??= o.serviceName;
+    for (const tag of o.tags) if (!t.tags.includes(tag)) t.tags.push(tag);
+    if (o.model && !t.models.includes(o.model)) t.models.push(o.model);
+    if (o.isRoot) t.root_span_id = o.spanId;
+    if (o.traceInput) t.input_preview = o.traceInput.slice(0, PREVIEW_CHARS);
+    else if (!t.input_preview && o.isRoot && o.input) t.input_preview = o.input.slice(0, PREVIEW_CHARS);
+    if (o.traceOutput) t.output_preview = o.traceOutput.slice(0, PREVIEW_CHARS);
+    else if (o.isRoot && o.output) t.output_preview = o.output.slice(0, PREVIEW_CHARS);
+  }
+
+  private writeTrace(t: TraceRow): void {
+    this.sql.exec(
+      `INSERT OR REPLACE INTO traces (trace_id, name, user_id, session_id, tags, environment, release, start_ms, end_ms,
+         observation_count, generation_count, error_count, total_tokens, total_cost, input_preview, output_preview,
+         root_span_id, service_name, models, updated_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      t.trace_id,
+      t.name,
+      t.user_id,
+      t.session_id,
+      JSON.stringify(t.tags),
+      t.environment,
+      t.release,
+      Number.isFinite(t.start_ms) ? t.start_ms : t.end_ms,
+      t.end_ms,
+      t.observation_count,
+      t.generation_count,
+      t.error_count,
+      t.total_tokens,
+      t.total_cost,
+      t.input_preview,
+      t.output_preview,
+      t.root_span_id,
+      t.service_name,
+      JSON.stringify(t.models),
+      Date.now(),
+    );
+  }
+
+  private embedCandidate(o: Observation): EmbedCandidate | null {
+    if (o.type !== "GENERATION" && o.type !== "AGENT") return null;
+    const input = readableText(o.input, 4_000, true);
+    const output = readableText(o.output, 4_000);
+    if (!input && !output) return null;
+    return {
+      spanId: o.spanId,
+      traceId: o.traceId,
+      type: o.type,
+      model: o.model,
+      startTime: o.startTime,
+      text: `${o.name}${o.model ? ` (${o.model})` : ""}\n${input}\n---\n${output}`.slice(0, 8_000),
+    };
+  }
+
+  async markEmbedded(spanIds: string[]): Promise<void> {
+    for (let i = 0; i < spanIds.length; i += 100) {
+      const chunk = spanIds.slice(i, i + 100);
+      this.sql.exec(`UPDATE observations SET embedded = 1 WHERE span_id IN (${chunk.map(() => "?").join(",")})`, ...chunk);
+    }
+  }
+
+  // ---------------------------------------------------------------- queries
+
+  async listTraces(q: TraceQuery): Promise<Row[]> {
+    const where: string[] = [];
+    const args: SqlStorageValue[] = [];
+    if (q.from !== undefined) {
+      where.push("start_ms >= ?");
+      args.push(q.from);
+    }
+    if (q.to !== undefined) {
+      where.push("start_ms < ?");
+      args.push(q.to);
+    }
+    if (q.before !== undefined) {
+      where.push("start_ms < ?");
+      args.push(q.before);
+    }
+    if (q.userId) {
+      where.push("user_id = ?");
+      args.push(q.userId);
+    }
+    if (q.sessionId) {
+      where.push("session_id = ?");
+      args.push(q.sessionId);
+    }
+    if (q.name) {
+      where.push("name = ?");
+      args.push(q.name);
+    }
+    if (q.environment) {
+      where.push("environment = ?");
+      args.push(q.environment);
+    }
+    if (q.errorsOnly) where.push("error_count > 0");
+    const limit = Math.min(Math.max(q.limit ?? 50, 1), 500);
+    return this.sql
+      .exec(
+        `SELECT * FROM traces ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY start_ms DESC LIMIT ?`,
+        ...args,
+        limit,
+      )
+      .toArray();
+  }
+
+  async getTrace(traceId: string): Promise<{ trace: Row | null; observations: Row[] }> {
+    const trace = this.sql.exec(`SELECT * FROM traces WHERE trace_id = ?`, traceId).toArray()[0] ?? null;
+    const observations = this.sql
+      .exec(`SELECT ${OBS_LIGHT_COLUMNS} FROM observations WHERE trace_id = ? ORDER BY start_ms LIMIT 10000`, traceId)
+      .toArray();
+    return { trace, observations };
+  }
+
+  async getObservation(spanId: string): Promise<Row | null> {
+    const row = this.sql.exec(`SELECT * FROM observations WHERE span_id = ?`, spanId).toArray()[0];
+    if (!row) return null;
+    const input = await unpack(row.input, row.input_gz);
+    const output = await unpack(row.output, row.output_gz);
+    const { input_gz: _a, output_gz: _b, hash: _h, ...rest } = row;
+    return { ...rest, input, output };
+  }
+
+  async getObservationsLight(spanIds: string[]): Promise<Row[]> {
+    if (spanIds.length === 0) return [];
+    const ids = spanIds.slice(0, 200);
+    return this.sql
+      .exec(`SELECT ${OBS_LIGHT_COLUMNS} FROM observations WHERE span_id IN (${ids.map(() => "?").join(",")})`, ...ids)
+      .toArray();
+  }
+
+  async search(q: string, limit = 50): Promise<Row[]> {
+    const match = ftsQuery(q);
+    if (!match) return [];
+    return this.sql
+      .exec(
+        `SELECT o.span_id, o.trace_id, o.name, o.type, o.start_ms, o.model, o.level, o.total_cost,
+                snippet(obs_fts, 1, '«', '»', '…', 24) AS snippet
+         FROM obs_fts JOIN observations o ON o.rowid = obs_fts.rowid
+         WHERE obs_fts MATCH ? ORDER BY rank LIMIT ?`,
+        match,
+        Math.min(limit, 200),
+      )
+      .toArray();
+  }
+
+  async rollups(q: RollupQuery): Promise<Row[]> {
+    const size = q.bucket === "day" ? DAY : HOUR;
+    const key = q.groupBy === "model" || q.groupBy === "type" || q.groupBy === "environment" ? q.groupBy : "''";
+    return this.sql
+      .exec(
+        `SELECT (hour / ${size}) * ${size} AS bucket, ${key} AS key,
+           ${ROLLUP_COLUMNS.map((c) => `SUM(${c}) AS ${c}`).join(", ")}
+         FROM rollup_hourly WHERE hour >= ? AND hour < ?
+         GROUP BY bucket, key ORDER BY bucket`,
+        q.from,
+        q.to,
+      )
+      .toArray();
+  }
+
+  async dimTop(q: { from: number; to: number; dim: string; limit?: number }): Promise<Row[]> {
+    return this.sql
+      .exec(
+        `SELECT value, SUM(observations) AS observations, SUM(generations) AS generations, SUM(errors) AS errors,
+                SUM(total_tokens) AS total_tokens, SUM(cost) AS cost
+         FROM rollup_daily_dim WHERE dim = ? AND day >= ? AND day < ?
+         GROUP BY value ORDER BY cost DESC, total_tokens DESC, observations DESC LIMIT ?`,
+        q.dim,
+        Math.floor(q.from / DAY) * DAY,
+        q.to,
+        Math.min(q.limit ?? 50, 500),
+      )
+      .toArray();
+  }
+
+  async stats(): Promise<Record<string, number | string | null>> {
+    const obs = this.sql.exec(`SELECT COUNT(*) AS n, MIN(start_ms) AS oldest FROM observations`).one();
+    const traces = this.sql.exec(`SELECT COUNT(*) AS n FROM traces`).one();
+    return {
+      projectId: this.getMeta("project_id"),
+      observations: Number(obs.n),
+      oldestObservationMs: obs.oldest === null ? null : Number(obs.oldest),
+      traces: Number(traces.n),
+      databaseBytes: this.ctx.storage.sql.databaseSize,
+    };
+  }
+
+  // ---------------------------------------------------------------- retention
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    const hotCutoff = now - intVar(this.env.HOT_DAYS, 14) * DAY;
+    const vectorCutoff = now - intVar(this.env.VECTOR_DAYS, 30) * DAY;
+    const projectId = this.getMeta("project_id");
+    let more = false;
+
+    // 1. Drop expired search vectors (they may outlive or predate the hot window).
+    if (this.env.VECTORS && projectId) {
+      const rows = this.sql
+        .exec(`SELECT span_id FROM observations WHERE embedded = 1 AND start_ms < ? LIMIT 1000`, Math.max(vectorCutoff, hotCutoff))
+        .toArray();
+      if (rows.length > 0) {
+        const ids = rows.map((r) => String(r.span_id));
+        await this.env.VECTORS.deleteByIds(ids.map((id) => `${projectId}:${id}`));
+        for (let i = 0; i < ids.length; i += 100) {
+          const chunk = ids.slice(i, i + 100);
+          this.sql.exec(`UPDATE observations SET embedded = 2 WHERE span_id IN (${chunk.map(() => "?").join(",")})`, ...chunk);
+        }
+        more ||= rows.length === 1000;
+      }
+    }
+
+    // 2. Drop spans and traces older than the hot window (rollups stay).
+    const expired = this.sql
+      .exec(`SELECT rowid AS rid FROM observations WHERE start_ms < ? AND embedded != 1 LIMIT 5000`, hotCutoff)
+      .toArray()
+      .map((r) => Number(r.rid));
+    for (let i = 0; i < expired.length; i += 100) {
+      const chunk = expired.slice(i, i + 100);
+      const marks = chunk.map(() => "?").join(",");
+      this.sql.exec(`DELETE FROM obs_fts WHERE rowid IN (${marks})`, ...chunk);
+      this.sql.exec(`DELETE FROM observations WHERE rowid IN (${marks})`, ...chunk);
+    }
+    more ||= expired.length === 5000;
+    this.sql.exec(
+      `DELETE FROM traces WHERE trace_id IN (SELECT trace_id FROM traces WHERE end_ms < ? LIMIT 5000)`,
+      hotCutoff,
+    );
+
+    await this.ctx.storage.setAlarm(now + (more ? 60_000 : 6 * HOUR));
+  }
+}

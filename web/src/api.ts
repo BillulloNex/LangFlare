@@ -1,0 +1,295 @@
+/** Typed client for the LangFlare dashboard API (see src/api/routes.ts in the Worker). */
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    credentials: "same-origin",
+    headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+  if (!res.ok) {
+    const msg =
+      data && typeof data === "object" && "error" in data
+        ? String((data as { error: unknown }).error)
+        : `${res.status} ${res.statusText}`;
+    throw new ApiError(res.status, msg);
+  }
+  return data as T;
+}
+
+function qs(params: Record<string, string | number | boolean | undefined | null>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === "" || v === false) continue;
+    sp.set(k, String(v));
+  }
+  const s = sp.toString();
+  return s ? `?${s}` : "";
+}
+
+// ------------------------------------------------------------------ types
+
+export interface RollupNumbers {
+  observations: number;
+  errors: number;
+  generations: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  other_tokens: number;
+  total_tokens: number;
+  cost: number;
+}
+
+export interface RollupRow extends RollupNumbers {
+  bucket: number;
+  key: string;
+}
+
+export interface ProjectRef {
+  id: string;
+  name: string;
+}
+
+export interface Overview {
+  from: number;
+  to: number;
+  bucket: "hour" | "day";
+  groupBy: string | null;
+  projects: ProjectRef[];
+  totals: RollupNumbers;
+  series: RollupRow[];
+}
+
+export interface TopRow {
+  value: string;
+  observations: number;
+  generations: number;
+  errors: number;
+  total_tokens: number;
+  cost: number;
+}
+
+export interface TraceRow {
+  trace_id: string;
+  project_id: string;
+  name: string | null;
+  user_id: string | null;
+  session_id: string | null;
+  tags: string | null;
+  environment: string | null;
+  release: string | null;
+  start_ms: number;
+  end_ms: number;
+  observation_count: number;
+  generation_count: number;
+  error_count: number;
+  total_tokens: number;
+  total_cost: number;
+  input_preview: string | null;
+  output_preview: string | null;
+  root_span_id: string | null;
+  service_name: string | null;
+  models: string | null;
+}
+
+export interface ObservationLight {
+  span_id: string;
+  trace_id: string;
+  parent_span_id: string | null;
+  name: string;
+  type: string;
+  start_ms: number;
+  end_ms: number | null;
+  completion_start_ms: number | null;
+  environment: string;
+  release: string | null;
+  version: string | null;
+  trace_name: string | null;
+  user_id: string | null;
+  session_id: string | null;
+  tags: string | null;
+  level: string;
+  status_message: string | null;
+  model: string | null;
+  model_parameters: string | null;
+  usage: string;
+  cost: string;
+  cost_source: string | null;
+  pricing_tier: string | null;
+  total_tokens: number;
+  total_cost: number;
+  input_chars: number;
+  output_chars: number;
+  service_name: string | null;
+  scope_name: string | null;
+  sdk_name: string | null;
+  is_root: number;
+}
+
+export interface ObservationFull extends ObservationLight {
+  input: string | null;
+  output: string | null;
+  metadata: string | null;
+  raw_key: string | null;
+  ingested_ms: number;
+}
+
+export interface TraceDetail {
+  trace: Omit<TraceRow, "project_id"> | null;
+  observations: ObservationLight[];
+}
+
+export interface SearchRow {
+  project_id: string;
+  span_id: string;
+  trace_id: string;
+  name: string;
+  type: string;
+  start_ms: number;
+  model: string | null;
+  level?: string;
+  total_cost: number;
+  snippet?: string;
+  score?: number;
+}
+
+export interface ApiKey {
+  public_key: string;
+  project_id: string;
+  hash_scheme: string;
+  note: string | null;
+  created_at: number;
+  last_used_at: number | null;
+}
+
+export interface ProjectStats {
+  projectId: string | null;
+  observations: number;
+  oldestObservationMs: number | null;
+  traces: number;
+  databaseBytes: number;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  created_at: number;
+  keys: ApiKey[];
+  stats: ProjectStats | null;
+}
+
+export interface NewKeys {
+  publicKey: string;
+  secretKey: string;
+}
+
+export interface AnthropicStatus {
+  configured: boolean;
+  lastSync: { value: string; updated_at: number } | null;
+}
+
+export interface AnthropicUsageRow {
+  bucket: string;
+  key: string;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  requests: number | null;
+}
+
+export interface AnthropicCostRow {
+  bucket: string;
+  key: string;
+  cost: number;
+  list_cost: number;
+}
+
+export interface AnthropicUsage {
+  from: number;
+  to: number;
+  groupBy: string;
+  usage: AnthropicUsageRow[];
+  cost: AnthropicCostRow[];
+}
+
+// ------------------------------------------------------------------ calls
+
+export const api = {
+  me: () => request<{ ok: boolean }>("GET", "/api/auth/me"),
+  login: (password: string) => request<{ ok: boolean }>("POST", "/api/auth/login", { password }),
+  logout: () => request<{ ok: boolean }>("POST", "/api/auth/logout"),
+
+  overview: (p: { from: number; to: number; bucket?: "hour" | "day"; groupBy?: string; projectId?: string }) =>
+    request<Overview>("GET", `/api/overview${qs(p)}`),
+  top: (p: { from: number; to: number; dim: string; limit?: number; projectId?: string }) =>
+    request<{ dim: string; data: TopRow[] }>("GET", `/api/top${qs(p)}`),
+  traces: (p: {
+    projectId?: string;
+    from?: number;
+    to?: number;
+    before?: number;
+    limit?: number;
+    userId?: string;
+    sessionId?: string;
+    name?: string;
+    errorsOnly?: boolean;
+  }) => request<{ data: TraceRow[]; nextBefore: number | null }>("GET", `/api/traces${qs(p)}`),
+  trace: (projectId: string, traceId: string) =>
+    request<TraceDetail>("GET", `/api/projects/${encodeURIComponent(projectId)}/traces/${encodeURIComponent(traceId)}`),
+  observation: (projectId: string, spanId: string) =>
+    request<ObservationFull>(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/observations/${encodeURIComponent(spanId)}`,
+    ),
+  search: (p: { q: string; mode: "keyword" | "semantic"; projectId?: string }) =>
+    request<{ mode: string; data: SearchRow[]; error?: string }>("GET", `/api/search${qs(p)}`),
+
+  projects: () => request<{ data: Project[] }>("GET", "/api/projects"),
+  createProject: (name: string) =>
+    request<{ project: { id: string; name: string; created_at: number } } & NewKeys>("POST", "/api/projects", { name }),
+  renameProject: (id: string, name: string) =>
+    request<{ ok: boolean }>("PATCH", `/api/projects/${encodeURIComponent(id)}`, { name }),
+  createKey: (id: string) => request<NewKeys>("POST", `/api/projects/${encodeURIComponent(id)}/keys`),
+  revokeKey: (id: string, publicKey: string) =>
+    request<{ ok: boolean }>(
+      "DELETE",
+      `/api/projects/${encodeURIComponent(id)}/keys/${encodeURIComponent(publicKey)}`,
+    ),
+
+  anthropicStatus: () => request<AnthropicStatus>("GET", "/api/anthropic/status"),
+  anthropicSync: () => request<{ usageRows: number; costRows: number }>("POST", "/api/anthropic/sync"),
+  anthropicUsage: (p: { from: number; to: number; groupBy: string; bucket?: "hour" | "day" }) =>
+    request<AnthropicUsage>("GET", `/api/anthropic/usage${qs(p)}`),
+};
+
+export function parseJsonSafe<T>(v: string | null | undefined, fallback: T): T {
+  if (!v) return fallback;
+  try {
+    return JSON.parse(v) as T;
+  } catch {
+    return fallback;
+  }
+}

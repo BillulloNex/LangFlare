@@ -1,0 +1,60 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "langflare",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-25",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "workers_dev": true,
+
+  // Dashboard (built by `pnpm run build` into web/dist); API and OTLP paths always hit the Worker.
+  "assets": {
+    "directory": "web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/v1/*"]
+  },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "langflare",
+      "database_id": "d579857c-6714-4fdf-b235-9937c8ae4ca7",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Raw OTLP payloads (expired after 30 days by a bucket lifecycle rule on raw/).
+  "r2_buckets": [{ "binding": "RAW", "bucket_name": "langflare-raw" }],
+
+  "queues": {
+    "producers": [{ "binding": "INGEST_QUEUE", "queue": "langflare-ingest" }],
+    "consumers": [
+      {
+        "queue": "langflare-ingest",
+        "max_batch_size": 10,
+        "max_batch_timeout": 2,
+        "max_retries": 8,
+        "dead_letter_queue": "langflare-ingest-dlq"
+      }
+    ]
+  },
+
+  "durable_objects": {
+    "bindings": [{ "name": "PROJECT", "class_name": "ProjectStore" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProjectStore"] }],
+
+  "ai": { "binding": "AI" },
+  "vectorize": [{ "binding": "VECTORS", "index_name": "langflare-search" }],
+
+  // Hourly Anthropic org usage sync (no-op unless ANTHROPIC_ADMIN_KEY is set).
+  "triggers": { "crons": ["17 * * * *"] },
+
+  "vars": {
+    "HOT_DAYS": "14",
+    "VECTOR_DAYS": "30",
+    "EMBED_MODEL": "@cf/google/embeddinggemma-2",
+    "EMBED_DIMS": "256"
+  }
+}

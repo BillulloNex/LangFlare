@@ -1,0 +1,32 @@
+{
+  "name": "langflare",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cloudflare-native LLM observability: OTLP traces, token and cost tracking, Claude org usage",
+  "type": "module",
+  "license": "MIT",
+  "packageManager": "pnpm@10.34.5",
+  "scripts": {
+    "dev": "wrangler dev",
+    "build": "pnpm --filter web build",
+    "deploy": "pnpm run build && wrangler deploy",
+    "typecheck": "tsc --noEmit && pnpm --filter web typecheck",
+    "test": "vitest run",
+    "cf-typegen": "wrangler types --env-interface Env src/worker-configuration.d.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.16.0",
+    "hono": "^4.13.23"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "@opentelemetry/api": "^1.10.0",
+    "@opentelemetry/otlp-transformer": "^0.302.0",
+    "@opentelemetry/resources": "^3.1.2",
+    "@opentelemetry/sdk-trace-base": "^2.12.0",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.170.0"
+  }
+}

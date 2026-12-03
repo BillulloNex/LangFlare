@@ -1,0 +1,350 @@
+/** Dashboard API (admin-only) and the small public surface Langfuse SDKs call. */
+import { Hono } from "hono";
+import {
+  authenticateProject,
+  checkPassword,
+  clearSession,
+  createSession,
+  forgetKey,
+  randomToken,
+  requireAdmin,
+  sha256Hex,
+} from "../auth";
+import type { Env } from "../env";
+import { semanticSearch } from "../search/vectors";
+import { syncAnthropicUsage } from "../sync/anthropic";
+
+type App = { Bindings: Env };
+type Row = Record<string, unknown>;
+
+const DAY = 86_400_000;
+
+function store(env: Env, projectId: string) {
+  return env.PROJECT.get(env.PROJECT.idFromName(projectId));
+}
+
+/** DO RPC results are structurally typed; treat rows as plain records. */
+async function rows(p: Promise<unknown>): Promise<Row[]> {
+  return (await p) as Row[];
+}
+
+async function listProjects(env: Env): Promise<{ id: string; name: string; created_at: number }[]> {
+  const { results } = await env.DB.prepare(`SELECT id, name, created_at FROM projects ORDER BY name`).all<{
+    id: string;
+    name: string;
+    created_at: number;
+  }>();
+  return results;
+}
+
+function range(q: Record<string, string | undefined>, defaultDays = 7): { from: number; to: number } {
+  const to = q.to ? Number(q.to) : Date.now();
+  const from = q.from ? Number(q.from) : to - defaultDays * DAY;
+  return { from, to };
+}
+
+function newKeys(): { publicKey: string; secretKey: string } {
+  return { publicKey: `pk-lf-${randomToken(16)}`, secretKey: `sk-lf-${randomToken(24)}` };
+}
+
+const NUMERIC_ROLLUP_FIELDS = [
+  "observations",
+  "errors",
+  "generations",
+  "input_tokens",
+  "output_tokens",
+  "cache_read_tokens",
+  "cache_write_tokens",
+  "reasoning_tokens",
+  "other_tokens",
+  "total_tokens",
+  "cost",
+] as const;
+
+export const api = new Hono<App>();
+
+// ------------------------------------------------------------------ public (SDK compatibility)
+
+api.get("/api/public/health", (c) => c.json({ status: "OK", version: "langflare-0.1.0" }));
+
+api.get("/api/public/projects", async (c) => {
+  const projectId = await authenticateProject(c.env, c.req.header("authorization"));
+  if (!projectId) return c.json({ message: "Invalid credentials" }, 401);
+  const row = await c.env.DB.prepare(`SELECT id, name FROM projects WHERE id = ?`).bind(projectId).first<Row>();
+  return c.json({ data: row ? [{ id: row.id, name: row.name, metadata: {} }] : [] });
+});
+
+// ------------------------------------------------------------------ auth
+
+api.post("/api/auth/login", async (c) => {
+  const body = await c.req.json<{ password?: string }>().catch(() => ({}) as { password?: string });
+  if (!c.env.ADMIN_PASSWORD) return c.json({ error: "ADMIN_PASSWORD is not configured" }, 503);
+  if (!body.password || !checkPassword(c.env, body.password)) return c.json({ error: "wrong password" }, 401);
+  await createSession(c);
+  return c.json({ ok: true });
+});
+
+api.post("/api/auth/logout", (c) => {
+  clearSession(c);
+  return c.json({ ok: true });
+});
+
+api.use("/api/*", async (c, next) => {
+  const path = c.req.path;
+  if (path.startsWith("/api/public/") || path.startsWith("/api/auth/login") || path === "/api/health") return next();
+  return requireAdmin(c, next);
+});
+
+api.get("/api/health", (c) => c.json({ ok: true }));
+api.get("/api/auth/me", (c) => c.json({ ok: true }));
+
+// ------------------------------------------------------------------ projects & keys
+
+api.get("/api/projects", async (c) => {
+  const projects = await listProjects(c.env);
+  const { results: keys } = await c.env.DB.prepare(
+    `SELECT public_key, project_id, hash_scheme, note, created_at, last_used_at FROM api_keys ORDER BY created_at`,
+  ).all<Row>();
+  const stats = await Promise.all(
+    projects.map((p) =>
+      store(c.env, p.id)
+        .stats()
+        .catch(() => null),
+    ),
+  );
+  return c.json({
+    data: projects.map((p, i) => ({ ...p, keys: keys.filter((k) => k.project_id === p.id), stats: stats[i] })),
+  });
+});
+
+api.post("/api/projects", async (c) => {
+  const body = await c.req.json<{ name?: string }>().catch(() => ({}) as { name?: string });
+  const name = body.name?.trim();
+  if (!name) return c.json({ error: "name is required" }, 400);
+  const id = `prj_${randomToken(8)}`;
+  const now = Date.now();
+  const keys = newKeys();
+  await c.env.DB.batch([
+    c.env.DB.prepare(`INSERT INTO projects (id, name, created_at) VALUES (?, ?, ?)`).bind(id, name, now),
+    c.env.DB.prepare(
+      `INSERT INTO api_keys (public_key, project_id, secret_hash, hash_scheme, created_at) VALUES (?, ?, ?, 'sha256', ?)`,
+    ).bind(keys.publicKey, id, await sha256Hex(keys.secretKey), now),
+  ]);
+  return c.json({ project: { id, name, created_at: now }, ...keys }, 201);
+});
+
+api.patch("/api/projects/:id", async (c) => {
+  const body = await c.req.json<{ name?: string }>().catch(() => ({}) as { name?: string });
+  if (!body.name?.trim()) return c.json({ error: "name is required" }, 400);
+  await c.env.DB.prepare(`UPDATE projects SET name = ? WHERE id = ?`).bind(body.name.trim(), c.req.param("id")).run();
+  return c.json({ ok: true });
+});
+
+api.post("/api/projects/:id/keys", async (c) => {
+  const id = c.req.param("id");
+  const exists = await c.env.DB.prepare(`SELECT 1 FROM projects WHERE id = ?`).bind(id).first();
+  if (!exists) return c.json({ error: "project not found" }, 404);
+  const keys = newKeys();
+  await c.env.DB.prepare(
+    `INSERT INTO api_keys (public_key, project_id, secret_hash, hash_scheme, created_at) VALUES (?, ?, ?, 'sha256', ?)`,
+  )
+    .bind(keys.publicKey, id, await sha256Hex(keys.secretKey), Date.now())
+    .run();
+  return c.json(keys, 201);
+});
+
+/** Import an existing Langfuse key (public key + fast hashed secret) so clients only need a new base URL. */
+api.post("/api/projects/:id/import-langfuse-key", async (c) => {
+  const id = c.req.param("id");
+  const body = await c.req
+    .json<{ publicKey?: string; fastHashedSecretKey?: string; note?: string }>()
+    .catch(() => ({}) as Record<string, string>);
+  if (!body.publicKey || !body.fastHashedSecretKey) return c.json({ error: "publicKey and fastHashedSecretKey are required" }, 400);
+  await c.env.DB.prepare(
+    `INSERT OR REPLACE INTO api_keys (public_key, project_id, secret_hash, hash_scheme, note, created_at)
+     VALUES (?, ?, ?, 'langfuse', ?, ?)`,
+  )
+    .bind(body.publicKey, id, body.fastHashedSecretKey, body.note ?? "imported from Langfuse", Date.now())
+    .run();
+  forgetKey(body.publicKey);
+  return c.json({ ok: true, needsSalt: !c.env.LANGFUSE_SALT });
+});
+
+api.delete("/api/projects/:id/keys/:publicKey", async (c) => {
+  const publicKey = c.req.param("publicKey");
+  await c.env.DB.prepare(`DELETE FROM api_keys WHERE public_key = ? AND project_id = ?`)
+    .bind(publicKey, c.req.param("id"))
+    .run();
+  forgetKey(publicKey);
+  return c.json({ ok: true });
+});
+
+// ------------------------------------------------------------------ analytics
+
+api.get("/api/overview", async (c) => {
+  const q = c.req.query();
+  const { from, to } = range(q);
+  const bucket = q.bucket === "hour" ? "hour" : "day";
+  const groupBy = q.groupBy === "project" ? "project" : (q.groupBy as "model" | "type" | "environment" | undefined) ?? null;
+  const projects = (await listProjects(c.env)).filter((p) => !q.projectId || p.id === q.projectId);
+  const perProject = await Promise.all(
+    projects.map(async (p) => {
+      const result = await rows(store(c.env, p.id).rollups({ from, to, bucket, groupBy: groupBy === "project" ? null : groupBy }));
+      return result.map((r): Row => ({ ...r, key: groupBy === "project" ? p.id : r.key }));
+    }),
+  );
+  const merged = new Map<string, Row>();
+  for (const row of perProject.flat()) {
+    const id = `${row.bucket}|${row.key}`;
+    const acc: Row = merged.get(id) ?? { bucket: row.bucket, key: row.key };
+    for (const f of NUMERIC_ROLLUP_FIELDS) acc[f] = Number(acc[f] ?? 0) + Number(row[f] ?? 0);
+    merged.set(id, acc);
+  }
+  const series = [...merged.values()].sort((a, b) => Number(a.bucket) - Number(b.bucket));
+  const totals: Row = {};
+  for (const f of NUMERIC_ROLLUP_FIELDS) totals[f] = series.reduce((s, r) => s + Number(r[f] ?? 0), 0);
+  return c.json({
+    from,
+    to,
+    bucket,
+    groupBy,
+    projects: projects.map((p) => ({ id: p.id, name: p.name })),
+    totals,
+    series,
+  });
+});
+
+api.get("/api/top", async (c) => {
+  const q = c.req.query();
+  const { from, to } = range(q);
+  const dim = ["user", "session", "service", "name"].includes(q.dim ?? "") ? q.dim! : "user";
+  const limit = Math.min(Number(q.limit ?? 50) || 50, 200);
+  const projects = (await listProjects(c.env)).filter((p) => !q.projectId || p.id === q.projectId);
+  const perProject = await Promise.all(projects.map((p) => rows(store(c.env, p.id).dimTop({ from, to, dim, limit }))));
+  const merged = new Map<string, Row>();
+  for (const row of perProject.flat()) {
+    const acc: Row = merged.get(String(row.value)) ?? { value: row.value };
+    for (const f of ["observations", "generations", "errors", "total_tokens", "cost"]) {
+      acc[f] = Number(acc[f] ?? 0) + Number(row[f] ?? 0);
+    }
+    merged.set(String(row.value), acc);
+  }
+  const data = [...merged.values()]
+    .sort((a, b) => Number(b.cost) - Number(a.cost) || Number(b.total_tokens) - Number(a.total_tokens))
+    .slice(0, limit);
+  return c.json({ dim, from, to, data });
+});
+
+api.get("/api/traces", async (c) => {
+  const q = c.req.query();
+  const limit = Math.min(Number(q.limit ?? 50) || 50, 200);
+  const query = {
+    from: q.from ? Number(q.from) : undefined,
+    to: q.to ? Number(q.to) : undefined,
+    before: q.before ? Number(q.before) : undefined,
+    limit,
+    userId: q.userId,
+    sessionId: q.sessionId,
+    name: q.name,
+    environment: q.environment,
+    errorsOnly: q.errorsOnly === "true",
+  };
+  const projects = (await listProjects(c.env)).filter((p) => !q.projectId || p.id === q.projectId);
+  const perProject = await Promise.all(
+    projects.map(async (p) => (await rows(store(c.env, p.id).listTraces(query))).map((t): Row => ({ ...t, project_id: p.id }))),
+  );
+  const data = perProject
+    .flat()
+    .sort((a, b) => Number(b.start_ms) - Number(a.start_ms))
+    .slice(0, limit);
+  const nextBefore = data.length === limit ? Number(data[data.length - 1]!.start_ms) : null;
+  return c.json({ data, nextBefore });
+});
+
+api.get("/api/projects/:id/traces/:traceId", async (c) => {
+  const result = await store(c.env, c.req.param("id")).getTrace(c.req.param("traceId"));
+  if (!result.trace && result.observations.length === 0) return c.json({ error: "trace not found (it may be older than the hot window)" }, 404);
+  return c.json(result);
+});
+
+api.get("/api/projects/:id/observations/:spanId", async (c) => {
+  const row = await store(c.env, c.req.param("id")).getObservation(c.req.param("spanId"));
+  if (!row) return c.json({ error: "observation not found" }, 404);
+  return c.json(row);
+});
+
+api.get("/api/search", async (c) => {
+  const q = c.req.query();
+  const text = (q.q ?? "").trim();
+  if (!text) return c.json({ data: [] });
+  const mode = q.mode === "semantic" ? "semantic" : "keyword";
+  const projects = (await listProjects(c.env)).filter((p) => !q.projectId || p.id === q.projectId);
+
+  if (mode === "keyword") {
+    const perProject = await Promise.all(
+      projects.map(async (p) => (await rows(store(c.env, p.id).search(text, 50))).map((r): Row => ({ ...r, project_id: p.id }))),
+    );
+    const data = perProject
+      .flat()
+      .sort((a, b) => Number(b.start_ms) - Number(a.start_ms))
+      .slice(0, 100);
+    return c.json({ mode, data });
+  }
+
+  if (!c.env.VECTORS || !c.env.AI) return c.json({ mode, data: [], error: "semantic search is not configured" });
+  const hits = await semanticSearch(c.env, text, { projectId: q.projectId, topK: 30 });
+  const byProject = new Map<string, string[]>();
+  for (const h of hits) byProject.set(h.projectId, [...(byProject.get(h.projectId) ?? []), h.spanId]);
+  const hydrated = (
+    await Promise.all(
+      [...byProject.entries()].map(async ([projectId, ids]) =>
+        (await rows(store(c.env, projectId).getObservationsLight(ids))).map((r): Row => ({ ...r, project_id: projectId })),
+      ),
+    )
+  ).flat();
+  const score = new Map(hits.map((h) => [`${h.projectId}:${h.spanId}`, h.score]));
+  const data = hydrated
+    .map((r) => ({ ...r, score: score.get(`${r.project_id}:${r.span_id}`) ?? 0 }))
+    .sort((a, b) => b.score - a.score);
+  return c.json({ mode, data });
+});
+
+// ------------------------------------------------------------------ Anthropic org usage
+
+api.get("/api/anthropic/status", async (c) => {
+  const state = await c.env.DB.prepare(`SELECT value, updated_at FROM sync_state WHERE key = 'anthropic_usage'`).first<Row>();
+  return c.json({ configured: Boolean(c.env.ANTHROPIC_ADMIN_KEY), lastSync: state ?? null });
+});
+
+api.post("/api/anthropic/sync", async (c) => {
+  if (!c.env.ANTHROPIC_ADMIN_KEY) return c.json({ error: "ANTHROPIC_ADMIN_KEY is not configured" }, 400);
+  return c.json(await syncAnthropicUsage(c.env));
+});
+
+api.get("/api/anthropic/usage", async (c) => {
+  const q = c.req.query();
+  const { from, to } = range(q, 30);
+  const allowed = ["model", "product", "actor", "api_key_id", "workspace_id"];
+  const groupBy = allowed.includes(q.groupBy ?? "") ? q.groupBy! : "model";
+  const day = q.bucket === "hour" ? "bucket_start" : "substr(bucket_start, 1, 10)";
+  const fromIso = new Date(from).toISOString();
+  const toIso = new Date(to).toISOString();
+  const usage = await c.env.DB.prepare(
+    `SELECT ${day} AS bucket, ${groupBy} AS key,
+       SUM(uncached_input_tokens) AS input_tokens, SUM(cache_read_input_tokens) AS cache_read_tokens,
+       SUM(cache_creation_5m_tokens + cache_creation_1h_tokens) AS cache_write_tokens,
+       SUM(output_tokens) AS output_tokens, SUM(total_tokens) AS total_tokens, SUM(requests) AS requests
+     FROM anthropic_usage WHERE bucket_start >= ? AND bucket_start < ?
+     GROUP BY bucket, key ORDER BY bucket`,
+  )
+    .bind(fromIso, toIso)
+    .all<Row>();
+  const cost = await c.env.DB.prepare(
+    `SELECT ${day} AS bucket, ${groupBy} AS key, SUM(amount_usd) AS cost, SUM(list_amount_usd) AS list_cost
+     FROM anthropic_cost WHERE bucket_start >= ? AND bucket_start < ?
+     GROUP BY bucket, key ORDER BY bucket`,
+  )
+    .bind(fromIso, toIso)
+    .all<Row>();
+  return c.json({ from, to, groupBy, usage: usage.results, cost: cost.results });
+});

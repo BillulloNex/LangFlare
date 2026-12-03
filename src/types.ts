@@ -1,0 +1,93 @@
+export type ObservationType =
+  | "SPAN"
+  | "GENERATION"
+  | "EVENT"
+  | "AGENT"
+  | "TOOL"
+  | "CHAIN"
+  | "RETRIEVER"
+  | "EVALUATOR"
+  | "EMBEDDING"
+  | "GUARDRAIL";
+
+export const OBSERVATION_TYPES: ReadonlySet<string> = new Set<ObservationType>([
+  "SPAN",
+  "GENERATION",
+  "EVENT",
+  "AGENT",
+  "TOOL",
+  "CHAIN",
+  "RETRIEVER",
+  "EVALUATOR",
+  "EMBEDDING",
+  "GUARDRAIL",
+]);
+
+export type Level = "DEBUG" | "DEFAULT" | "WARNING" | "ERROR";
+
+/** One normalized span, the unit LangFlare stores, prices and aggregates. */
+export interface Observation {
+  projectId: string;
+  traceId: string;
+  spanId: string;
+  parentSpanId: string | null;
+  name: string;
+  type: ObservationType;
+  /** Epoch milliseconds (fractional). */
+  startTime: number;
+  endTime: number | null;
+  completionStartTime: number | null;
+  environment: string;
+  release: string | null;
+  version: string | null;
+  traceName: string | null;
+  userId: string | null;
+  sessionId: string | null;
+  tags: string[];
+  level: Level;
+  statusMessage: string | null;
+  model: string | null;
+  modelParameters: Record<string, unknown> | null;
+  /** Token counts by usage type, as provided (e.g. input, output, cache_read_input_tokens). */
+  usage: Record<string, number>;
+  /** USD cost by usage type, including "total" when known. */
+  cost: Record<string, number>;
+  costSource: "provided" | "calculated" | null;
+  pricingTier: string | null;
+  totalTokens: number;
+  totalCost: number;
+  /** Serialized input / output (JSON text or plain text). */
+  input: string | null;
+  output: string | null;
+  /** Trace-level input/output set explicitly via langfuse.trace.input/output. */
+  traceInput: string | null;
+  traceOutput: string | null;
+  metadata: Record<string, unknown>;
+  serviceName: string | null;
+  scopeName: string | null;
+  sdkName: string | null;
+  /** True when this span is the root of its trace (no parent, or explicitly marked). */
+  isRoot: boolean;
+  /** R2 key of the raw OTLP payload this span came from. */
+  rawKey: string;
+  ingestedAt: number;
+}
+
+/** Canonical token buckets used for rollups and dashboards. */
+export interface TokenBuckets {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning: number;
+  other: number;
+  total: number;
+}
+
+export interface IngestMessage {
+  projectId: string;
+  key: string;
+  contentType: string;
+  contentEncoding: string | null;
+  receivedAt: number;
+}

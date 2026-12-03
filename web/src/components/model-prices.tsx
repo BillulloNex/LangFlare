@@ -35,7 +35,7 @@ function pick(prices: Record<string, number>, key: PriceKey): number | undefined
 function perMillion(v: number | undefined): string {
   if (v === undefined) return "–";
   const m = v * 1e6;
-  return `$${m < 1 ? Number(m.toFixed(4)) : m.toFixed(2)}`;
+  return `$${m === 0 || m >= 0.01 ? m.toFixed(2) : Number(m.toPrecision(2))}`;
 }
 
 function defaultTier(m: CustomModel) {
@@ -207,7 +207,8 @@ export function ModelPrices({ projectId }: { projectId: string }) {
                 <span>
                   <span className="font-mono text-xs">{u.model}</span>
                   <span className="ml-2 text-zinc-500">
-                    {fmtNum(u.generations)} calls · {fmtNum(u.total_tokens)} tokens counted at $0
+                    {fmtNum(u.generations)} {u.generations === 1 ? "call" : "calls"} · {fmtNum(u.total_tokens)} tokens
+                    counted at $0
                   </span>
                 </span>
                 <Button plain onClick={() => setDraft(newDraft(u.model))}>

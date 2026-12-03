@@ -211,6 +211,13 @@ export interface CustomModel {
   created_at: number;
 }
 
+/** Prices are USD per token (the dialog converts from per-1M). */
+export interface ModelPriceInput {
+  modelName: string;
+  matchPattern?: string;
+  prices: Partial<Record<"input" | "output" | "cache_read" | "cache_write", number>>;
+}
+
 export interface NewKeys {
   publicKey: string;
   secretKey: string;
@@ -255,6 +262,15 @@ export const api = {
     request<{ ok: boolean }>("PATCH", `/api/projects/${encodeURIComponent(id)}`, { name }),
   createKey: (id: string) => request<NewKeys>("POST", `/api/projects/${encodeURIComponent(id)}/keys`),
   models: (id: string) => request<{ data: CustomModel[] }>("GET", `/api/projects/${encodeURIComponent(id)}/models`),
+  createModel: (id: string, body: ModelPriceInput) =>
+    request<{ id: string }>("POST", `/api/projects/${encodeURIComponent(id)}/models`, body),
+  updateModel: (id: string, modelId: string, body: ModelPriceInput) =>
+    request<{ ok: boolean }>("PUT", `/api/projects/${encodeURIComponent(id)}/models/${encodeURIComponent(modelId)}`, body),
+  unpricedModels: (id: string) =>
+    request<{ days: number; data: { model: string; generations: number; total_tokens: number; last_hour: number }[] }>(
+      "GET",
+      `/api/projects/${encodeURIComponent(id)}/unpriced-models`,
+    ),
   deleteModel: (id: string, modelId: string) =>
     request<{ ok: boolean }>("DELETE", `/api/projects/${encodeURIComponent(id)}/models/${encodeURIComponent(modelId)}`),
   revokeKey: (id: string, publicKey: string) =>

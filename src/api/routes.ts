@@ -13,6 +13,7 @@ import {
 import type { Env } from "../env";
 import { semanticSearch } from "../search/vectors";
 import { forgetCustomModels } from "../pricing/custom";
+import { defaultPattern, expandPrices, validatePattern, type SimplePrices } from "../pricing/simple";
 import { syncAnthropicUsage } from "../sync/anthropic";
 
 type App = { Bindings: Env };
@@ -192,23 +193,73 @@ api.get("/api/projects/:id/models", async (c) => {
   return c.json({ data: results.map((r) => ({ ...r, tiers: JSON.parse(String(r.tiers)) })) });
 });
 
-api.post("/api/projects/:id/models", async (c) => {
-  const body = await c.req
-    .json<{ modelName?: string; matchPattern?: string; prices?: Record<string, number> }>()
-    .catch(() => ({}) as Record<string, never>);
-  if (!body.modelName || !body.prices || Object.keys(body.prices).length === 0) {
-    return c.json({ error: "modelName and prices are required" }, 400);
+interface ModelPriceBody {
+  modelName?: string;
+  matchPattern?: string;
+  /** USD per token for input / output / cache_read / cache_write. */
+  prices?: SimplePrices;
+  /** Extra usage-type prices, USD per unit, kept as given (e.g. web_search_requests). */
+  extraPrices?: Record<string, number>;
+}
+
+type TierJson = { name: string; isDefault: boolean; priority: number; conditions: unknown[]; prices: Record<string, number> };
+
+function parseModelBody(body: ModelPriceBody): { error: string } | { name: string; pattern: string; prices: Record<string, number> } {
+  const name = body.modelName?.trim();
+  if (!name) return { error: "Model name is required." };
+  const pattern = body.matchPattern?.trim() || defaultPattern(name);
+  const patternError = validatePattern(pattern);
+  if (patternError) return { error: `Match pattern is not a valid regular expression: ${patternError}` };
+  const simple: SimplePrices = {};
+  for (const [k, v] of Object.entries(body.prices ?? {})) {
+    if (v === null || v === undefined || (v as unknown) === "") continue;
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0) return { error: `Price for ${k} must be a non-negative number.` };
+    simple[k as keyof SimplePrices] = n;
   }
-  const pattern = body.matchPattern || `(?i)^${body.modelName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
-  const tiers = [{ name: "Standard", isDefault: true, priority: 0, conditions: [], prices: body.prices }];
+  const prices = expandPrices(simple, body.extraPrices ?? {});
+  if (Object.keys(prices).length === 0) return { error: "Set at least one price." };
+  return { name, pattern, prices };
+}
+
+api.post("/api/projects/:id/models", async (c) => {
+  const parsed = parseModelBody(await c.req.json<ModelPriceBody>().catch(() => ({})));
+  if ("error" in parsed) return c.json({ error: parsed.error }, 400);
+  const tiers: TierJson[] = [{ name: "Standard", isDefault: true, priority: 0, conditions: [], prices: parsed.prices }];
   const id = `mdl_${randomToken(8)}`;
   await c.env.DB.prepare(
     `INSERT INTO model_prices (id, project_id, model_name, match_pattern, tiers, source, created_at) VALUES (?, ?, ?, ?, ?, 'manual', ?)`,
   )
-    .bind(id, c.req.param("id"), body.modelName, pattern, JSON.stringify(tiers), Date.now())
+    .bind(id, c.req.param("id"), parsed.name, parsed.pattern, JSON.stringify(tiers), Date.now())
     .run();
   forgetCustomModels(c.req.param("id"));
   return c.json({ id }, 201);
+});
+
+/** Updates name, pattern and the default tier's prices; other tiers (e.g. imported fast mode) are kept. */
+api.put("/api/projects/:id/models/:modelId", async (c) => {
+  const row = await c.env.DB.prepare(`SELECT tiers FROM model_prices WHERE id = ? AND project_id = ?`)
+    .bind(c.req.param("modelId"), c.req.param("id"))
+    .first<{ tiers: string }>();
+  if (!row) return c.json({ error: "model price not found" }, 404);
+  const parsed = parseModelBody(await c.req.json<ModelPriceBody>().catch(() => ({})));
+  if ("error" in parsed) return c.json({ error: parsed.error }, 400);
+  const tiers = JSON.parse(row.tiers) as TierJson[];
+  const def = tiers.find((t) => t.isDefault);
+  if (def) def.prices = parsed.prices;
+  else tiers.unshift({ name: "Standard", isDefault: true, priority: 0, conditions: [], prices: parsed.prices });
+  await c.env.DB.prepare(`UPDATE model_prices SET model_name = ?, match_pattern = ?, tiers = ?, source = 'manual' WHERE id = ?`)
+    .bind(parsed.name, parsed.pattern, JSON.stringify(tiers), c.req.param("modelId"))
+    .run();
+  forgetCustomModels(c.req.param("id"));
+  return c.json({ ok: true });
+});
+
+/** Models this project called recently that ended up with no cost. */
+api.get("/api/projects/:id/unpriced-models", async (c) => {
+  const days = Math.min(Number(c.req.query("days") ?? 30) || 30, 365);
+  const result = await rows(store(c.env, c.req.param("id")).unpricedModels(Date.now() - days * DAY));
+  return c.json({ days, data: result });
 });
 
 api.delete("/api/projects/:id/models/:modelId", async (c) => {

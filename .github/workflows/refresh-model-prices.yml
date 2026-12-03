@@ -1,0 +1,65 @@
+name: Refresh model prices
+
+# Pulls Langfuse's default model price list weekly; if it changed, tests, commits to main and deploys.
+# (Pushes made with GITHUB_TOKEN don't trigger other workflows, so this one deploys itself.)
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Sync price list
+        id: sync
+        run: |
+          node scripts/sync-model-prices.mjs | tee sync-summary.json
+          if git diff --quiet -- src/pricing/model-prices.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Commit to main
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          summary=$(node -e 'const s=JSON.parse(require("fs").readFileSync("sync-summary.json","utf8").split("\nwrote")[0]);console.log(`added ${s.added.length}, removed ${s.removed.length}, re-priced ${s.changed.length}`)')
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/pricing/model-prices.json
+          git commit -m "Refresh built-in model prices from Langfuse ($summary)"
+          git push origin HEAD:main
+
+      - name: Deploy
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          pnpm exec wrangler d1 migrations apply langflare --remote
+          pnpm exec wrangler deploy

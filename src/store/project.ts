@@ -854,6 +854,19 @@ export class ProjectStore extends DurableObject<Env> {
       .toArray();
   }
 
+  /** Models with LLM calls but no cost since `from` (no matching price, or $0 prices). */
+  async unpricedModels(from: number): Promise<Row[]> {
+    return this.sql
+      .exec(
+        `SELECT model, SUM(generations) AS generations, SUM(total_tokens) AS total_tokens, MAX(hour) AS last_hour
+         FROM rollup_hourly WHERE hour >= ? AND model != ''
+         GROUP BY model HAVING SUM(generations) > 0 AND SUM(cost) = 0
+         ORDER BY generations DESC LIMIT 50`,
+        Math.floor(from / HOUR) * HOUR,
+      )
+      .toArray();
+  }
+
   async stats(): Promise<Record<string, number | string | null>> {
     const obs = this.sql.exec(`SELECT COUNT(*) AS n, MIN(start_ms) AS oldest FROM observations`).one();
     const traces = this.sql.exec(`SELECT COUNT(*) AS n FROM traces`).one();

@@ -19,7 +19,11 @@ Dashboard (React, static assets) ──▶ /api/* on the same Worker
 ```
 
 - **Exact totals.** Each span is deduplicated by span id and a content hash inside its project's Durable Object. If a span changes, its old contribution is subtracted before the new one is added, all in one SQLite transaction. Retries never double count.
-- **Pricing.** Uses Langfuse's model price list (MIT, see `NOTICE`), including tiered prices such as Claude fast mode. Costs a client sends with the span take precedence over calculated ones.
+- **Pricing.** A cost the client sends with the span is used as is. Otherwise the model name is matched against:
+  - the project's own prices first (**Settings → Model prices**, where you can add, edit and delete them; models seen with no price are listed there);
+  - then the built-in list, which is Langfuse's model price list (MIT, see `NOTICE`) and includes tiered prices such as Claude fast mode.
+
+  The built-in list refreshes weekly from Langfuse (`.github/workflows/refresh-model-prices.yml`, or run `node scripts/sync-model-prices.mjs`). Cost is fixed when a call is ingested, so a price change applies to new calls only.
 - **Attribute mapping.** Follows Langfuse's OTel ingestion: `langfuse.*` attributes, GenAI semantic conventions (`gen_ai.*`), OpenLLMetry, OpenInference, the Vercel AI SDK and Claude Code (`com.anthropic.claude_code.tracing`).
 
 ## Sending data

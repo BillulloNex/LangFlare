@@ -2,12 +2,16 @@
 // Rewrites Claude Code span attributes into the fields Langfuse displays
 // (input/output, usage, model, user, session) and holds the Langfuse keys
 // so they are never distributed to employee machines.
+//
+// Mirror: when MIRROR_BASE_URL is set (BeeTrace), every transformed request is also
+// sent there in the background with the same keys. The client only ever sees the
+// primary (LANGFUSE_BASE_URL) response, so the mirror can't break tracing.
 
 const okEmpty = () =>
   new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (request.method === 'GET' && url.pathname === '/health') {
@@ -51,6 +55,8 @@ export default {
       if (encoding) headers['content-encoding'] = encoding;
     }
 
+    if (env.MIRROR_BASE_URL) ctx.waitUntil(mirror(env, headers, body));
+
     const res = await fetch(upstream, { method: 'POST', headers, body });
     return new Response(await res.text(), {
       status: res.status,
@@ -58,6 +64,16 @@ export default {
     });
   },
 };
+
+async function mirror(env, headers, body) {
+  const target = `${env.MIRROR_BASE_URL.replace(/\/$/, '')}/api/public/otel/v1/traces`;
+  try {
+    const res = await fetch(target, { method: 'POST', headers, body });
+    if (!res.ok) console.error(`mirror ${target} -> HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  } catch (err) {
+    console.error(`mirror ${target} failed: ${err}`);
+  }
+}
 
 function authorized(request, env) {
   if (!env.INGEST_TOKEN) return false;

@@ -48,3 +48,5 @@ jobs:
       - run: pnpm run build
       - run: pnpm exec wrangler d1 migrations apply langflare --remote
       - run: pnpm exec wrangler deploy
+      - name: Deploy Claude Code proxy
+        run: pnpm exec wrangler deploy --config proxy/claude-code/wrangler.jsonc

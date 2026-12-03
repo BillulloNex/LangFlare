@@ -1,0 +1,17 @@
+{
+  // Claude Code OTLP proxy used by the Claude Team's managed settings
+  // (OTEL_EXPORTER_OTLP_ENDPOINT = https://claude-code-langfuse-proxy.thomas-aed.workers.dev).
+  // Secrets (set once, kept across deploys): INGEST_TOKEN, LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY.
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "claude-code-langfuse-proxy",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "vars": {
+    // Primary: its response is returned to Claude Code.
+    "LANGFUSE_BASE_URL": "https://fuse.beenex.cloud",
+    // Mirror: also receives every request, in the background. Remove to stop mirroring.
+    "MIRROR_BASE_URL": "https://trace.beenex.company"
+  }
+}

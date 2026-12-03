@@ -2,7 +2,6 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
-  Legend,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -117,7 +116,18 @@ export function StackedBars({
   height?: number;
 }) {
   return (
-    <div style={{ height }} className="w-full">
+    <div className="w-full">
+      {data.series.length > 1 ? (
+        <ul className="mb-3 flex flex-wrap gap-x-4 gap-y-1 text-xs/5 text-zinc-600 dark:text-zinc-400">
+          {data.series.map((s) => (
+            <li key={s.key} className="flex items-center gap-1.5">
+              <span className="size-2 rounded-xs" style={{ background: s.color }} />
+              {s.label}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <div style={{ height }}>
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data.rows} margin={{ top: 8, right: 8, bottom: 0, left: 0 }} barCategoryGap="20%">
           <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
@@ -149,16 +159,6 @@ export function StackedBars({
               />
             )}
           />
-          {data.series.length > 1 ? (
-            <Legend
-              verticalAlign="top"
-              align="left"
-              height={32}
-              iconType="square"
-              iconSize={8}
-              wrapperStyle={{ fontSize: 12, color: "var(--chart-axis)" }}
-            />
-          ) : null}
           {data.series.map((s, i) => (
             <Bar
               key={s.key}
@@ -173,6 +173,7 @@ export function StackedBars({
           ))}
         </BarChart>
       </ResponsiveContainer>
+      </div>
     </div>
   );
 }

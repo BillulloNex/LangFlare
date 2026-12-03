@@ -176,7 +176,11 @@ export function TraceDetailPage() {
       </Link>
       <div className="mt-4 flex flex-wrap items-center gap-3">
         <Heading>{trace?.name ?? "Trace"}</Heading>
-        {trace && trace.error_count > 0 ? <Badge color="red">{trace.error_count} errors</Badge> : null}
+        {trace && trace.error_count > 0 ? (
+          <Badge color="red">
+            {trace.error_count} error{trace.error_count === 1 ? "" : "s"}
+          </Badge>
+        ) : null}
         {tags.map((t) => (
           <Badge key={t}>{t}</Badge>
         ))}

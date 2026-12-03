@@ -18,7 +18,11 @@ function parse(text: string | null): unknown {
 }
 
 function asMessages(v: unknown): Message[] | null {
-  const list = Array.isArray(v) ? v : v && typeof v === "object" && Array.isArray((v as { messages?: unknown }).messages) ? (v as { messages: unknown[] }).messages : null;
+  let list: unknown[] | null = null;
+  if (Array.isArray(v)) list = v;
+  else if (v && typeof v === "object" && Array.isArray((v as { messages?: unknown }).messages)) {
+    list = (v as { messages: unknown[] }).messages;
+  } else if (v && typeof v === "object" && "role" in (v as object)) list = [v]; // a single message
   if (!list || list.length === 0) return null;
   return list.every((m) => m && typeof m === "object" && "role" in (m as object)) ? (list as Message[]) : null;
 }
@@ -53,6 +57,70 @@ function Part({ part }: { part: unknown }) {
     }
   }
   return <Json value={part} />;
+}
+
+/** OpenAI-style `tool_calls` ({ function: { name, arguments } }) and plain { name, input } calls. */
+function ToolCalls({ calls }: { calls: unknown[] }) {
+  return (
+    <>
+      {calls.map((c, i) => {
+        const call = (c ?? {}) as Record<string, unknown>;
+        const fn = (call.function ?? {}) as Record<string, unknown>;
+        const name = String(fn.name ?? call.name ?? "");
+        let args: unknown = fn.arguments ?? call.arguments ?? call.input ?? call.args;
+        if (typeof args === "string") {
+          try {
+            args = JSON.parse(args);
+          } catch {
+            // keep the raw string
+          }
+        }
+        return (
+          <div key={i} className="rounded-md bg-sky-500/10 p-2">
+            <div className="mb-1 text-xs font-medium text-sky-700 dark:text-sky-400">Tool call · {name}</div>
+            {args !== undefined && args !== null && !(typeof args === "object" && Object.keys(args as object).length === 0) ? (
+              <Json value={args} />
+            ) : null}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+/** Reasoning blocks: [{ type: "thinking", content | thinking | text }] or a string. */
+function Thinking({ value }: { value: unknown }) {
+  const items = Array.isArray(value) ? value : [value];
+  const text = items
+    .map((t) =>
+      typeof t === "string" ? t : String((t as Record<string, unknown>)?.content ?? (t as Record<string, unknown>)?.thinking ?? (t as Record<string, unknown>)?.text ?? ""),
+    )
+    .filter(Boolean)
+    .join("\n\n");
+  if (!text) return null;
+  return (
+    <details className="rounded-md bg-zinc-950/[2.5%] p-2 dark:bg-white/5">
+      <summary className="cursor-pointer text-xs font-medium text-zinc-500">Thinking</summary>
+      <p className="mt-2 text-sm/6 whitespace-pre-wrap text-zinc-600 dark:text-zinc-400">{text}</p>
+    </details>
+  );
+}
+
+function MessageBody({ m }: { m: Message }) {
+  const known = new Set(["role", "content", "tool_calls", "thinking", "reasoning", "name", "tool_call_id", "id"]);
+  const extra = Object.fromEntries(Object.entries(m).filter(([k]) => !known.has(k)));
+  return (
+    <div className="space-y-2 pl-1">
+      {m.thinking !== undefined || m.reasoning !== undefined ? <Thinking value={m.thinking ?? m.reasoning} /> : null}
+      {Array.isArray(m.content) ? (
+        (m.content as unknown[]).map((c, j) => <Part key={j} part={c} />)
+      ) : m.content !== undefined && m.content !== null && m.content !== "" ? (
+        <Part part={m.content} />
+      ) : null}
+      {Array.isArray(m.tool_calls) ? <ToolCalls calls={m.tool_calls} /> : null}
+      {Object.keys(extra).length > 0 ? <Json value={extra} /> : null}
+    </div>
+  );
 }
 
 function Json({ value }: { value: unknown }) {
@@ -97,15 +165,7 @@ export function IOView({ label, text, truncated }: { label: string; text: string
             {shown!.map((m, i) => (
               <div key={i} className="space-y-1.5">
                 <Badge color={ROLE_COLOR[String(m.role)] ?? "zinc"}>{String(m.role)}</Badge>
-                <div className="space-y-2 pl-1">
-                  {Array.isArray(m.content) ? (
-                    (m.content as unknown[]).map((c, j) => <Part key={j} part={c} />)
-                  ) : m.content !== undefined ? (
-                    <Part part={m.content} />
-                  ) : (
-                    <Json value={m} />
-                  )}
-                </div>
+                <MessageBody m={m} />
               </div>
             ))}
           </div>

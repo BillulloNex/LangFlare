@@ -7,7 +7,8 @@ export function fmtUsd(v: number | null | undefined): string {
   if (abs >= 1000) return `$${(n / 1000).toFixed(2)}k`;
   if (abs >= 1) return `$${n.toFixed(2)}`;
   if (abs >= 0.01) return `$${n.toFixed(3)}`;
-  return `$${n.toPrecision(2)}`;
+  if (abs >= 0.0001) return `$${n.toFixed(4)}`;
+  return "<$0.0001";
 }
 
 export function fmtNum(v: number | null | undefined): string {

@@ -1,262 +1,135 @@
-import { useState, type FormEvent } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { api, type NewKeys, type Project } from "../api";
-import { useProjects } from "../components/ProjectSelect";
-import { CopyButton, Empty, ErrorBox, Loading } from "../components/ui";
-import { fmtBytes, fmtNum, fmtRelative, fmtTime } from "../format";
+import { PlusIcon } from "@heroicons/react/16/solid";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { api, type NewKeys } from "../api";
+import { Button } from "../catalyst/button";
+import { Dialog, DialogActions, DialogBody, DialogTitle } from "../catalyst/dialog";
+import { ErrorMessage, Field, Label } from "../catalyst/fieldset";
+import { Heading } from "../catalyst/heading";
+import { Input } from "../catalyst/input";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../catalyst/table";
+import { NewKeysDialog } from "../components/keys";
+import { useProjects } from "../components/layout";
+import { EmptyState, ErrorState, LoadingState } from "../components/ui";
+import { fmtNum, fmtRelative, fmtUsd } from "../format";
 
-function snippets(keys: NewKeys) {
-  const origin = window.location.origin;
-  const endpoint = `${origin}/api/public/otel/v1/traces`;
-  const basic = btoa(`${keys.publicKey}:${keys.secretKey}`);
-  return [
-    {
-      title: "Langfuse SDKs (Python / JS)",
-      text: `LANGFUSE_PUBLIC_KEY=${keys.publicKey}\nLANGFUSE_SECRET_KEY=${keys.secretKey}\nLANGFUSE_HOST=${origin}`,
-    },
-    {
-      title: "Any OpenTelemetry exporter",
-      text: `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=${endpoint}\nOTEL_EXPORTER_OTLP_TRACES_HEADERS=Authorization=Basic ${basic}`,
-    },
-    {
-      title: "Claude Code (env in ~/.claude/settings.json)",
-      text: JSON.stringify(
-        {
-          env: {
-            CLAUDE_CODE_ENABLE_TELEMETRY: "1",
-            OTEL_TRACES_EXPORTER: "otlp",
-            OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf",
-            OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: endpoint,
-            OTEL_EXPORTER_OTLP_TRACES_HEADERS: `Authorization=Basic ${basic}`,
-          },
-        },
-        null,
-        2,
-      ),
-    },
-  ];
-}
-
-function NewKeyBox({ keys, title, onClose }: { keys: NewKeys; title: string; onClose: () => void }) {
-  return (
-    <div className="secret-box">
-      <div className="row" style={{ justifyContent: "space-between" }}>
-        <strong>{title}</strong>
-        <button className="small" onClick={onClose}>
-          Done
-        </button>
-      </div>
-      <p className="muted" style={{ margin: "6px 0 10px" }}>
-        Copy the secret key now. It is stored hashed and cannot be shown again.
-      </p>
-      <dl className="kv">
-        <dt>Public key</dt>
-        <dd className="mono">
-          {keys.publicKey} <CopyButton text={keys.publicKey} />
-        </dd>
-        <dt>Secret key</dt>
-        <dd className="mono">
-          {keys.secretKey} <CopyButton text={keys.secretKey} />
-        </dd>
-      </dl>
-      {snippets(keys).map((s) => (
-        <div key={s.title} className="snippet">
-          <div className="muted" style={{ fontSize: 12, margin: "10px 0 4px" }}>
-            {s.title}
-          </div>
-          <pre className="code">{s.text}</pre>
-          <CopyButton text={s.text} />
-        </div>
-      ))}
-    </div>
-  );
-}
+const DAY = 86_400_000;
 
 export function ProjectsPage() {
-  const qc = useQueryClient();
   const projects = useProjects();
+  const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const to = Math.ceil(Date.now() / 60_000) * 60_000;
+  const usage = useQuery({
+    queryKey: ["overview", "all-projects-30d", to],
+    queryFn: () => api.overview({ from: to - 30 * DAY, to, bucket: "day", groupBy: "project" }),
+  });
   const [name, setName] = useState("");
-  const [created, setCreated] = useState<{ title: string; keys: NewKeys } | null>(null);
-
-  const refresh = () => qc.invalidateQueries({ queryKey: ["projects"] });
+  const [created, setCreated] = useState<{ id: string; keys: NewKeys } | null>(null);
+  const creating = params.get("new") === "1";
 
   const create = useMutation({
-    mutationFn: (n: string) => api.createProject(n),
-    onSuccess: (res) => {
-      setCreated({ title: `Project “${res.project.name}” created`, keys: res });
+    mutationFn: () => api.createProject(name.trim()),
+    onSuccess: async (r) => {
+      await qc.invalidateQueries({ queryKey: ["projects"] });
       setName("");
-      void refresh();
+      setParams({}, { replace: true });
+      setCreated({ id: r.project.id, keys: { publicKey: r.publicKey, secretKey: r.secretKey } });
     },
   });
 
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    if (name.trim()) create.mutate(name.trim());
-  };
+  const perProject = new Map<string, { cost: number; tokens: number; calls: number }>();
+  for (const r of usage.data?.series ?? []) {
+    const acc = perProject.get(r.key) ?? { cost: 0, tokens: 0, calls: 0 };
+    acc.cost += Number(r.cost);
+    acc.tokens += Number(r.total_tokens);
+    acc.calls += Number(r.generations);
+    perProject.set(r.key, acc);
+  }
 
   return (
     <>
-      <div className="page-head">
-        <h1>Projects</h1>
-        <form className="row" onSubmit={submit}>
-          <input placeholder="New project name" value={name} onChange={(e) => setName(e.target.value)} />
-          <button className="primary" type="submit" disabled={!name.trim() || create.isPending}>
-            {create.isPending ? "Creating…" : "Create project"}
-          </button>
-        </form>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <Heading>Projects</Heading>
+        <Button onClick={() => setParams({ new: "1" })}>
+          <PlusIcon />
+          New project
+        </Button>
       </div>
-      {create.error ? <ErrorBox error={create.error} /> : null}
-      {created && <NewKeyBox title={created.title} keys={created.keys} onClose={() => setCreated(null)} />}
 
-      {projects.isLoading ? (
-        <Loading />
-      ) : projects.error ? (
-        <ErrorBox error={projects.error} />
-      ) : (projects.data?.data.length ?? 0) === 0 ? (
-        <div className="card">
-          <Empty>No projects yet. Create one to get ingestion keys.</Empty>
-        </div>
-      ) : (
-        <div className="grid">
-          {projects.data!.data.map((p) => (
-            <ProjectCard key={p.id} project={p} onKeys={(title, keys) => setCreated({ title, keys })} onChange={refresh} />
-          ))}
-        </div>
-      )}
-    </>
-  );
-}
+      {projects.isLoading ? <LoadingState /> : null}
+      {projects.error ? <ErrorState error={projects.error} /> : null}
+      {projects.data && projects.data.data.length === 0 ? (
+        <EmptyState title="No projects yet">Create a project to get API keys and start sending traces.</EmptyState>
+      ) : null}
 
-function ProjectCard({
-  project,
-  onKeys,
-  onChange,
-}: {
-  project: Project;
-  onKeys: (title: string, keys: NewKeys) => void;
-  onChange: () => void;
-}) {
-  const [editing, setEditing] = useState(false);
-  const [name, setName] = useState(project.name);
+      {projects.data && projects.data.data.length > 0 ? (
+        <Table className="mt-8 [--gutter:--spacing(6)] lg:[--gutter:--spacing(10)]">
+          <TableHead>
+            <TableRow>
+              <TableHeader>Name</TableHeader>
+              <TableHeader className="text-right">Cost (30d)</TableHeader>
+              <TableHeader className="text-right">Tokens (30d)</TableHeader>
+              <TableHeader className="text-right">LLM calls (30d)</TableHeader>
+              <TableHeader className="text-right">Recent traces</TableHeader>
+              <TableHeader>Created</TableHeader>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {projects.data.data.map((p) => {
+              const u = perProject.get(p.id);
+              return (
+                <TableRow key={p.id} href={`/project/${p.id}`} title={p.name}>
+                  <TableCell className="font-medium">{p.name}</TableCell>
+                  <TableCell className="text-right">{usage.isLoading ? "…" : fmtUsd(u?.cost)}</TableCell>
+                  <TableCell className="text-right">{usage.isLoading ? "…" : fmtNum(u?.tokens)}</TableCell>
+                  <TableCell className="text-right">{usage.isLoading ? "…" : fmtNum(u?.calls)}</TableCell>
+                  <TableCell className="text-right">{fmtNum(p.stats?.traces ?? 0)}</TableCell>
+                  <TableCell className="text-zinc-500">{fmtRelative(p.created_at)}</TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      ) : null}
 
-  const rename = useMutation({
-    mutationFn: () => api.renameProject(project.id, name.trim()),
-    onSuccess: () => {
-      setEditing(false);
-      onChange();
-    },
-  });
-  const addKey = useMutation({
-    mutationFn: () => api.createKey(project.id),
-    onSuccess: (keys) => {
-      onKeys(`New key for “${project.name}”`, keys);
-      window.scrollTo({ top: 0, behavior: "smooth" });
-      onChange();
-    },
-  });
-  const revoke = useMutation({
-    mutationFn: (publicKey: string) => api.revokeKey(project.id, publicKey),
-    onSuccess: onChange,
-  });
-
-  const s = project.stats;
-  return (
-    <div className="card">
-      <h2>
-        {editing ? (
-          <form
-            className="row"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (name.trim()) rename.mutate();
-            }}
-          >
-            <input value={name} onChange={(e) => setName(e.target.value)} autoFocus />
-            <button type="submit" className="small primary" disabled={rename.isPending}>
-              Save
-            </button>
-            <button type="button" className="small" onClick={() => setEditing(false)}>
+      <Dialog open={creating} onClose={() => setParams({}, { replace: true })}>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (name.trim()) create.mutate();
+          }}
+        >
+          <DialogTitle>New project</DialogTitle>
+          <DialogBody>
+            <Field>
+              <Label>Project name</Label>
+              <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} invalid={create.isError} />
+              {create.isError ? <ErrorMessage>{(create.error as Error).message}</ErrorMessage> : null}
+            </Field>
+          </DialogBody>
+          <DialogActions>
+            <Button plain onClick={() => setParams({}, { replace: true })}>
               Cancel
-            </button>
-          </form>
-        ) : (
-          <span className="row">
-            {project.name}
-            <span className="muted mono" style={{ fontWeight: 400, fontSize: 12 }}>
-              {project.id}
-            </span>
-          </span>
-        )}
-        {!editing && (
-          <span className="row">
-            <button className="small" onClick={() => setEditing(true)}>
-              Rename
-            </button>
-            <button className="small" onClick={() => addKey.mutate()} disabled={addKey.isPending}>
-              New key
-            </button>
-          </span>
-        )}
-      </h2>
-      {(rename.error || addKey.error || revoke.error) && <ErrorBox error={rename.error ?? addKey.error ?? revoke.error} />}
-      <div className="row muted" style={{ gap: 18, marginBottom: 10 }}>
-        <span>
-          <strong className="num">{s ? fmtNum(s.traces) : "–"}</strong> traces
-        </span>
-        <span>
-          <strong className="num">{s ? fmtNum(s.observations) : "–"}</strong> observations (hot window)
-        </span>
-        <span>
-          <strong className="num">{s ? fmtBytes(s.databaseBytes) : "–"}</strong> stored
-        </span>
-        {s?.oldestObservationMs && <span>oldest {fmtRelative(s.oldestObservationMs)}</span>}
-        <span>created {fmtTime(project.created_at)}</span>
-      </div>
-      {project.keys.length === 0 ? (
-        <div className="muted">No keys. Create one to start sending traces.</div>
-      ) : (
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Public key</th>
-                <th>Type</th>
-                <th>Created</th>
-                <th>Last used</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {project.keys.map((k) => (
-                <tr key={k.public_key}>
-                  <td className="mono">
-                    {k.public_key} <CopyButton text={k.public_key} />
-                  </td>
-                  <td>
-                    {k.hash_scheme === "langfuse" ? <span className="badge">imported from Langfuse</span> : <span className="badge">native</span>}
-                    {k.note && <span className="muted"> {k.note}</span>}
-                  </td>
-                  <td>{fmtRelative(k.created_at)}</td>
-                  <td>{k.last_used_at ? fmtRelative(k.last_used_at) : <span className="muted">–</span>}</td>
-                  <td className="num">
-                    <button
-                      className="small danger"
-                      disabled={revoke.isPending}
-                      onClick={() => {
-                        if (confirm(`Revoke ${k.public_key}? Clients using it will stop being able to send traces.`)) {
-                          revoke.mutate(k.public_key);
-                        }
-                      }}
-                    >
-                      Revoke
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
+            </Button>
+            <Button type="submit" disabled={!name.trim() || create.isPending}>
+              {create.isPending ? "Creating…" : "Create"}
+            </Button>
+          </DialogActions>
+        </form>
+      </Dialog>
+
+      <NewKeysDialog
+        keys={created?.keys ?? null}
+        title="Project created"
+        onClose={() => {
+          const id = created?.id;
+          setCreated(null);
+          if (id) navigate(`/project/${id}`);
+        }}
+      />
+    </>
   );
 }

@@ -1,6 +1,11 @@
-import { useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 import { api } from "../api";
+import { AuthLayout } from "../catalyst/auth-layout";
+import { Button } from "../catalyst/button";
+import { ErrorMessage, Field, Label } from "../catalyst/fieldset";
+import { Heading } from "../catalyst/heading";
+import { Input } from "../catalyst/input";
 import { Logo } from "../components/Logo";
 
 export function Login() {
@@ -9,41 +14,42 @@ export function Login() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const submit = async (e: FormEvent) => {
+  async function submit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
       await api.login(password);
       qc.setQueryData(["me"], true);
-      await qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "me" });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed");
     } finally {
       setBusy(false);
     }
-  };
+  }
 
   return (
-    <div className="login">
-      <form className="card" onSubmit={submit}>
-        <div className="brand">
-          <Logo />
-          LangFlare
-        </div>
-        <input
-          type="password"
-          placeholder="Admin password"
-          autoComplete="current-password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          autoFocus
-        />
-        <button className="primary" type="submit" disabled={busy || !password}>
+    <AuthLayout>
+      <form onSubmit={submit} className="grid w-full max-w-sm grid-cols-1 gap-8">
+        <Logo className="size-9" />
+        <Heading>Sign in to LangFlare</Heading>
+        <Field>
+          <Label>Admin password</Label>
+          <Input
+            type="password"
+            name="password"
+            autoComplete="current-password"
+            autoFocus
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            invalid={Boolean(error)}
+          />
+          {error ? <ErrorMessage>{error}</ErrorMessage> : null}
+        </Field>
+        <Button type="submit" className="w-full" disabled={busy || !password}>
           {busy ? "Signing in…" : "Sign in"}
-        </button>
-        {error && <div className="error-box" style={{ padding: 0 }}>{error}</div>}
+        </Button>
       </form>
-    </div>
+    </AuthLayout>
   );
 }

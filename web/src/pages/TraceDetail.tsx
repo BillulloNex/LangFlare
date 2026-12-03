@@ -1,298 +1,249 @@
-import { useMemo, useState } from "react";
+import { ChevronLeftIcon } from "@heroicons/react/16/solid";
 import { useQuery } from "@tanstack/react-query";
-import { Link, useParams } from "react-router-dom";
+import clsx from "clsx";
+import { useMemo } from "react";
+import { useParams, useSearchParams } from "react-router-dom";
 import { api, parseJsonSafe, type ObservationLight } from "../api";
-import { IOView } from "../components/IOView";
-import { useProjectNames } from "../components/ProjectSelect";
-import { ErrorBox, Loading, Tile, TypeBadge } from "../components/ui";
-import { fmtDuration, fmtNum, fmtTime, fmtUsd, shortId } from "../format";
+import { Badge } from "../catalyst/badge";
+import { DescriptionDetails, DescriptionList, DescriptionTerm } from "../catalyst/description-list";
+import { Heading, Subheading } from "../catalyst/heading";
+import { Link } from "../catalyst/link";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../catalyst/table";
+import { IOView } from "../components/io";
+import { useProject } from "../components/layout";
+import { ErrorState, LevelBadge, LoadingState, TypeBadge } from "../components/ui";
+import { fmtDuration, fmtNum, fmtTime, fmtUsd } from "../format";
+
+/** The ingester keeps up to 1M characters per input/output field. */
+const MAX_IO_HINT = 1_000_000;
 
 interface Node {
   obs: ObservationLight;
-  children: Node[];
   depth: number;
 }
 
-function buildTree(observations: ObservationLight[]): Node[] {
-  const byId = new Map<string, Node>();
-  for (const o of observations) byId.set(o.span_id, { obs: o, children: [], depth: 0 });
-  const roots: Node[] = [];
-  for (const node of byId.values()) {
-    const parent = node.obs.parent_span_id ? byId.get(node.obs.parent_span_id) : undefined;
-    if (parent && parent !== node) parent.children.push(node);
-    else roots.push(node);
+/** Depth-first order of the observation tree; orphans (parent not in this trace) become roots. */
+function flattenTree(observations: ObservationLight[]): Node[] {
+  const ids = new Set(observations.map((o) => o.span_id));
+  const children = new Map<string, ObservationLight[]>();
+  const roots: ObservationLight[] = [];
+  for (const o of observations) {
+    if (o.parent_span_id && ids.has(o.parent_span_id)) {
+      const list = children.get(o.parent_span_id) ?? [];
+      list.push(o);
+      children.set(o.parent_span_id, list);
+    } else roots.push(o);
   }
-  const sort = (nodes: Node[], depth: number) => {
-    nodes.sort((a, b) => a.obs.start_ms - b.obs.start_ms);
-    for (const n of nodes) {
-      n.depth = depth;
-      sort(n.children, depth + 1);
-    }
+  const out: Node[] = [];
+  const visit = (o: ObservationLight, depth: number) => {
+    out.push({ obs: o, depth });
+    for (const c of (children.get(o.span_id) ?? []).sort((a, b) => a.start_ms - b.start_ms)) visit(c, depth + 1);
   };
-  sort(roots, 0);
-  return roots;
-}
-
-function flatten(nodes: Node[], collapsed: Set<string>, out: Node[] = []): Node[] {
-  for (const n of nodes) {
-    out.push(n);
-    if (!collapsed.has(n.obs.span_id)) flatten(n.children, collapsed, out);
-  }
+  for (const r of roots.sort((a, b) => a.start_ms - b.start_ms)) visit(r, 0);
   return out;
 }
 
-export function TraceDetailPage() {
-  const { projectId = "", traceId = "" } = useParams();
-  const projectNames = useProjectNames();
-  const [selected, setSelected] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-
-  const q = useQuery({ queryKey: ["trace", projectId, traceId], queryFn: () => api.trace(projectId, traceId) });
-  const observations = q.data?.observations ?? [];
-  const tree = useMemo(() => buildTree(observations), [observations]);
-  const rows = useMemo(() => flatten(tree, collapsed), [tree, collapsed]);
-
-  const bounds = useMemo(() => {
-    let start = Infinity;
-    let end = 0;
-    for (const o of observations) {
-      start = Math.min(start, o.start_ms);
-      end = Math.max(end, o.end_ms ?? o.start_ms);
-    }
-    return { start, span: Math.max(end - start, 1) };
-  }, [observations]);
-
-  const selectedId = selected ?? q.data?.trace?.root_span_id ?? rows[0]?.obs.span_id ?? null;
-
-  if (q.isLoading) return <Loading />;
-  if (q.error) return <ErrorBox error={q.error} />;
-  const trace = q.data?.trace;
-
-  const toggle = (id: string) =>
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-
-  return (
-    <>
-      <div className="page-head">
-        <div>
-          <div className="muted" style={{ fontSize: 12 }}>
-            <Link className="link" to={`/traces?projectId=${encodeURIComponent(projectId)}`}>
-              {projectNames.get(projectId) ?? projectId}
-            </Link>{" "}
-            / trace <span className="mono">{traceId}</span>
-          </div>
-          <h1>{trace?.name ?? shortId(traceId, 16)}</h1>
-        </div>
-        <div className="row muted">
-          {trace?.user_id && (
-            <Link className="link" to={`/traces?userId=${encodeURIComponent(trace.user_id)}`}>
-              user: {trace.user_id}
-            </Link>
-          )}
-          {trace?.session_id && (
-            <Link className="link" to={`/traces?sessionId=${encodeURIComponent(trace.session_id)}`}>
-              session: {shortId(trace.session_id, 14)}
-            </Link>
-          )}
-          {parseJsonSafe<string[]>(trace?.tags, []).map((t) => (
-            <span className="chip" key={t}>
-              {t}
-            </span>
-          ))}
-        </div>
-      </div>
-
-      {trace && (
-        <div className="tiles">
-          <Tile label="Cost" value={fmtUsd(trace.total_cost)} />
-          <Tile label="Tokens" value={fmtNum(trace.total_tokens)} />
-          <Tile label="LLM calls" value={fmtNum(trace.generation_count)} sub={`${fmtNum(trace.observation_count)} observations`} />
-          <Tile label="Latency" value={fmtDuration(trace.end_ms - trace.start_ms)} sub={fmtTime(trace.start_ms)} />
-          <Tile label="Errors" value={fmtNum(trace.error_count)} sub={trace.environment ?? ""} />
-        </div>
-      )}
-
-      <div className="trace-layout">
-        <div className="card">
-          <h2>
-            Observations <span className="muted">{observations.length}</span>
-          </h2>
-          <div className="tree">
-            {rows.map(({ obs, children, depth }) => {
-              const left = ((obs.start_ms - bounds.start) / bounds.span) * 100;
-              const width = (((obs.end_ms ?? obs.start_ms) - obs.start_ms) / bounds.span) * 100;
-              const err = obs.level === "ERROR";
-              return (
-                <div
-                  key={obs.span_id}
-                  className={`tree-row ${obs.span_id === selectedId ? "selected" : ""}`}
-                  onClick={() => setSelected(obs.span_id)}
-                >
-                  <div className="tree-label" style={{ paddingLeft: Math.min(depth, 12) * 14 }}>
-                    <span
-                      className="toggle"
-                      onClick={(e) => {
-                        if (children.length === 0) return;
-                        e.stopPropagation();
-                        toggle(obs.span_id);
-                      }}
-                    >
-                      {children.length > 0 ? (collapsed.has(obs.span_id) ? "▶" : "▼") : ""}
-                    </span>
-                    <TypeBadge type={obs.type} />
-                    <span className="name" title={obs.name}>
-                      {obs.name}
-                    </span>
-                    {err && <span className="badge err">error</span>}
-                    <span className="tree-meta">
-                      {fmtDuration(obs.end_ms !== null ? obs.end_ms - obs.start_ms : null)}
-                      {obs.total_tokens > 0 && ` · ${fmtNum(obs.total_tokens)} tok`}
-                      {obs.total_cost > 0 && ` · ${fmtUsd(obs.total_cost)}`}
-                    </span>
-                  </div>
-                  <div className="bar-track">
-                    <div
-                      className={`bar t-${obs.type} ${err ? "err" : ""}`}
-                      style={{ left: `${Math.min(left, 99.5)}%`, width: `${Math.max(width, 0.3)}%` }}
-                    />
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-        <div className="card detail">
-          {selectedId ? <ObservationDetail projectId={projectId} spanId={selectedId} /> : <div className="muted">Select an observation.</div>}
-        </div>
-      </div>
-    </>
-  );
-}
-
-function NumberTable({ title, data, money }: { title: string; data: Record<string, number>; money?: boolean }) {
-  const entries = Object.entries(data).filter(([, v]) => typeof v === "number");
-  if (entries.length === 0) return null;
-  return (
-    <section>
-      <h3>{title}</h3>
-      <table>
-        <tbody>
-          {entries.map(([k, v]) => (
-            <tr key={k}>
-              <td className="mono">{k}</td>
-              <td className="num">{money ? fmtUsd(v) : fmtNum(v)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </section>
-  );
-}
-
-function ObservationDetail({ projectId, spanId }: { projectId: string; spanId: string }) {
-  const [showMeta, setShowMeta] = useState(false);
-  const q = useQuery({
-    queryKey: ["observation", projectId, spanId],
-    queryFn: () => api.observation(projectId, spanId),
-  });
-  if (q.isLoading) return <Loading />;
-  if (q.error) return <ErrorBox error={q.error} />;
+function ObservationPanel({ projectId, spanId }: { projectId: string; spanId: string }) {
+  const q = useQuery({ queryKey: ["observation", projectId, spanId], queryFn: () => api.observation(projectId, spanId) });
+  if (q.isLoading) return <LoadingState />;
+  if (q.error) return <ErrorState error={q.error} />;
   const o = q.data!;
   const usage = parseJsonSafe<Record<string, number>>(o.usage, {});
   const cost = parseJsonSafe<Record<string, number>>(o.cost, {});
   const params = parseJsonSafe<Record<string, unknown> | null>(o.model_parameters, null);
   const metadata = parseJsonSafe<Record<string, unknown>>(o.metadata, {});
+  const usageKeys = Object.keys(usage).filter((k) => k !== "total");
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <div className="flex flex-wrap items-center gap-2">
+          <TypeBadge type={o.type} />
+          <LevelBadge level={o.level} />
+          <Subheading className="truncate">{o.name}</Subheading>
+        </div>
+        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm/6 text-zinc-500 dark:text-zinc-400">
+          <span>{fmtTime(o.start_ms)}</span>
+          <span>Latency {fmtDuration(o.end_ms !== null ? o.end_ms - o.start_ms : null)}</span>
+          {o.completion_start_ms ? <span>First token {fmtDuration(o.completion_start_ms - o.start_ms)}</span> : null}
+          {o.model ? <span>{o.model}</span> : null}
+          {o.total_tokens ? <span>{fmtNum(o.total_tokens)} tokens</span> : null}
+          {o.total_cost ? <span>{fmtUsd(o.total_cost)}</span> : null}
+        </div>
+        {o.status_message ? (
+          <div className="mt-3 rounded-lg bg-red-500/10 px-3 py-2 font-mono text-xs/5 whitespace-pre-wrap text-red-700 dark:text-red-400">
+            {o.status_message}
+          </div>
+        ) : null}
+      </div>
+
+      <IOView label="Input" text={o.input} truncated={o.input_chars >= MAX_IO_HINT} />
+      <IOView label="Output" text={o.output} truncated={o.output_chars >= MAX_IO_HINT} />
+
+      {usageKeys.length > 0 ? (
+        <div>
+          <Subheading level={3}>Usage</Subheading>
+          <Table dense className="mt-2">
+            <TableHead>
+              <TableRow>
+                <TableHeader>Type</TableHeader>
+                <TableHeader className="text-right">Tokens</TableHeader>
+                <TableHeader className="text-right">Cost</TableHeader>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {usageKeys.map((k) => (
+                <TableRow key={k}>
+                  <TableCell className="font-mono text-xs">{k}</TableCell>
+                  <TableCell className="text-right">{fmtNum(usage[k])}</TableCell>
+                  <TableCell className="text-right">{cost[k] !== undefined ? fmtUsd(cost[k]) : "–"}</TableCell>
+                </TableRow>
+              ))}
+              <TableRow>
+                <TableCell className="font-medium">Total</TableCell>
+                <TableCell className="text-right font-medium">{fmtNum(o.total_tokens)}</TableCell>
+                <TableCell className="text-right font-medium">{fmtUsd(o.total_cost)}</TableCell>
+              </TableRow>
+            </TableBody>
+          </Table>
+          <p className="mt-2 text-xs/5 text-zinc-500">
+            {o.cost_source === "provided" ? "Cost reported by the client." : o.pricing_tier ? `Priced with the ${o.pricing_tier} tier.` : "No price for this model."}
+          </p>
+        </div>
+      ) : null}
+
+      {params ? (
+        <div>
+          <Subheading level={3}>Model parameters</Subheading>
+          <DescriptionList className="mt-2">
+            {Object.entries(params).map(([k, v]) => (
+              <div key={k} className="contents">
+                <DescriptionTerm>{k}</DescriptionTerm>
+                <DescriptionDetails className="font-mono text-xs">{typeof v === "string" ? v : JSON.stringify(v)}</DescriptionDetails>
+              </div>
+            ))}
+          </DescriptionList>
+        </div>
+      ) : null}
+
+      {Object.keys(metadata).length > 0 ? (
+        <details className="group">
+          <summary className="cursor-pointer text-sm/6 font-semibold text-zinc-950 dark:text-white">
+            Metadata ({Object.keys(metadata).length})
+          </summary>
+          <DescriptionList className="mt-2">
+            {Object.entries(metadata)
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([k, v]) => (
+                <div key={k} className="contents">
+                  <DescriptionTerm className="font-mono text-xs break-all">{k}</DescriptionTerm>
+                  <DescriptionDetails className="font-mono text-xs break-all">
+                    {typeof v === "string" ? v : JSON.stringify(v)}
+                  </DescriptionDetails>
+                </div>
+              ))}
+          </DescriptionList>
+        </details>
+      ) : null}
+    </div>
+  );
+}
+
+export function TraceDetailPage() {
+  const { projectId } = useProject();
+  const { traceId = "" } = useParams();
+  const [params, setParams] = useSearchParams();
+  const q = useQuery({ queryKey: ["trace", projectId, traceId], queryFn: () => api.trace(projectId, traceId) });
+  const nodes = useMemo(() => flattenTree(q.data?.observations ?? []), [q.data]);
+
+  if (q.isLoading) return <LoadingState />;
+  if (q.error) return <ErrorState error={q.error} />;
+  const trace = q.data!.trace;
+  const start = Math.min(...nodes.map((n) => n.obs.start_ms));
+  const end = Math.max(...nodes.map((n) => n.obs.end_ms ?? n.obs.start_ms));
+  const span = Math.max(end - start, 1);
+  const selected = params.get("observation") ?? trace?.root_span_id ?? nodes[0]?.obs.span_id ?? null;
+  const tags = parseJsonSafe<string[]>(trace?.tags ?? null, []);
 
   return (
     <>
-      <h2>
-        <span className="row" style={{ gap: 6, minWidth: 0 }}>
-          <TypeBadge type={o.type} />
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{o.name}</span>
-        </span>
-        {o.level === "ERROR" && <span className="badge err">error</span>}
-      </h2>
-      <section>
-        <dl className="kv">
-          <dt>Start</dt>
-          <dd>{fmtTime(o.start_ms)}</dd>
-          <dt>Duration</dt>
-          <dd>
-            {fmtDuration(o.end_ms !== null ? o.end_ms - o.start_ms : null)}
-            {o.completion_start_ms !== null && (
-              <span className="muted"> · first token {fmtDuration(o.completion_start_ms - o.start_ms)}</span>
-            )}
-          </dd>
-          {o.model && (
-            <>
-              <dt>Model</dt>
-              <dd>
-                {o.model}
-                {o.pricing_tier && <span className="muted"> · {o.pricing_tier}</span>}
-              </dd>
-            </>
-          )}
-          {o.total_tokens > 0 && (
-            <>
-              <dt>Tokens</dt>
-              <dd className="mono">{fmtNum(o.total_tokens)}</dd>
-            </>
-          )}
-          {(o.total_cost > 0 || o.cost_source) && (
-            <>
-              <dt>Cost</dt>
-              <dd>
-                {fmtUsd(o.total_cost)} {o.cost_source && <span className="muted">({o.cost_source})</span>}
-              </dd>
-            </>
-          )}
-          {o.service_name && (
-            <>
-              <dt>Service</dt>
-              <dd>{o.service_name}</dd>
-            </>
-          )}
-          <dt>Span id</dt>
-          <dd className="mono">{o.span_id}</dd>
-        </dl>
-      </section>
-      {o.status_message && (
-        <section>
-          <h3>Status</h3>
-          <pre className="code">{o.status_message}</pre>
-        </section>
-      )}
-      <section>
-        <h3>Input</h3>
-        <IOView text={o.input} chars={o.input_chars} />
-      </section>
-      <section>
-        <h3>Output</h3>
-        <IOView text={o.output} chars={o.output_chars} />
-      </section>
-      <div className="grid grid-2">
-        <NumberTable title="Usage" data={usage} />
-        <NumberTable title="Cost (USD)" data={cost} money />
+      <Link
+        href={`/project/${projectId}/traces`}
+        className="inline-flex items-center gap-2 text-sm/6 text-zinc-500 dark:text-zinc-400"
+      >
+        <ChevronLeftIcon className="size-4 fill-zinc-400 dark:fill-zinc-500" />
+        Traces
+      </Link>
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <Heading>{trace?.name ?? "Trace"}</Heading>
+        {trace && trace.error_count > 0 ? <Badge color="red">{trace.error_count} errors</Badge> : null}
+        {tags.map((t) => (
+          <Badge key={t}>{t}</Badge>
+        ))}
       </div>
-      {params && Object.keys(params).length > 0 && (
-        <section>
-          <h3>Model parameters</h3>
-          <pre className="code">{JSON.stringify(params, null, 2)}</pre>
-        </section>
-      )}
-      <section>
-        <h3>
-          <button className="small" onClick={() => setShowMeta((s) => !s)}>
-            {showMeta ? "Hide" : "Show"} metadata ({Object.keys(metadata).length})
-          </button>
-        </h3>
-        {showMeta && <pre className="code">{JSON.stringify(metadata, null, 2)}</pre>}
-      </section>
+      <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm/6 text-zinc-500 dark:text-zinc-400">
+        <span>{fmtTime(start)}</span>
+        <span>Latency {fmtDuration(end - start)}</span>
+        {trace ? <span>{fmtNum(trace.total_tokens)} tokens</span> : null}
+        {trace ? <span>{fmtUsd(trace.total_cost)}</span> : null}
+        {trace?.user_id ? (
+          <Link className="underline decoration-zinc-950/20 dark:decoration-white/20" href={`/project/${projectId}/users/${encodeURIComponent(trace.user_id)}`}>
+            User {trace.user_id}
+          </Link>
+        ) : null}
+        {trace?.session_id ? (
+          <Link className="underline decoration-zinc-950/20 dark:decoration-white/20" href={`/project/${projectId}/sessions/${encodeURIComponent(trace.session_id)}`}>
+            Session {trace.session_id}
+          </Link>
+        ) : null}
+        <span className="font-mono text-xs/6">{traceId}</span>
+      </div>
+
+      <div className="mt-8 grid gap-8 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+        <div className="overflow-hidden rounded-lg ring-1 ring-zinc-950/10 lg:max-h-[calc(100vh-14rem)] lg:overflow-y-auto dark:ring-white/10">
+          {nodes.map(({ obs, depth }) => {
+            const left = ((obs.start_ms - start) / span) * 100;
+            const width = Math.max((((obs.end_ms ?? obs.start_ms) - obs.start_ms) / span) * 100, 0.5);
+            return (
+              <button
+                key={obs.span_id}
+                type="button"
+                onClick={() =>
+                  setParams(
+                    (prev) => {
+                      const next = new URLSearchParams(prev);
+                      next.set("observation", obs.span_id);
+                      return next;
+                    },
+                    { replace: true },
+                  )
+                }
+                className={clsx(
+                  "block w-full border-b border-zinc-950/5 px-3 py-2 text-left last:border-b-0 dark:border-white/5",
+                  selected === obs.span_id ? "bg-zinc-950/5 dark:bg-white/10" : "hover:bg-zinc-950/2.5 dark:hover:bg-white/5",
+                )}
+              >
+                <div className="flex items-center gap-2" style={{ paddingLeft: depth * 14 }}>
+                  <TypeBadge type={obs.type} />
+                  <span className="min-w-0 flex-1 truncate text-sm/6 font-medium">{obs.name}</span>
+                  {obs.level === "ERROR" ? <span className="size-2 shrink-0 rounded-full bg-red-500" aria-label="error" /> : null}
+                  <span className="shrink-0 text-xs/5 text-zinc-500 tabular-nums">
+                    {fmtDuration(obs.end_ms !== null ? obs.end_ms - obs.start_ms : null)}
+                    {obs.total_cost ? ` · ${fmtUsd(obs.total_cost)}` : ""}
+                  </span>
+                </div>
+                <div className="mt-1.5 h-1 rounded-full bg-zinc-950/5 dark:bg-white/5" style={{ marginLeft: depth * 14 }}>
+                  <div
+                    className={clsx("h-1 rounded-full", obs.level === "ERROR" ? "bg-red-500" : obs.type === "GENERATION" ? "bg-orange-500" : "bg-zinc-400 dark:bg-zinc-500")}
+                    style={{ marginLeft: `${left}%`, width: `${width}%` }}
+                  />
+                </div>
+              </button>
+            );
+          })}
+        </div>
+        <div className="min-w-0">{selected ? <ObservationPanel projectId={projectId} spanId={selected} /> : null}</div>
+      </div>
     </>
   );
 }

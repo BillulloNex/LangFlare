@@ -76,22 +76,6 @@ export function shortId(id: string | null | undefined, n = 8): string {
   return id.length > n + 1 ? `${id.slice(0, n)}…` : id;
 }
 
-/** Deterministic palette for series keys. */
-const PALETTE = [
-  "#f2541b",
-  "#f5a524",
-  "#3b82f6",
-  "#10b981",
-  "#a855f7",
-  "#ec4899",
-  "#14b8a6",
-  "#eab308",
-  "#6366f1",
-  "#84cc16",
-  "#ef4444",
-  "#0ea5e9",
-];
-
-export function seriesColor(index: number): string {
-  return PALETTE[index % PALETTE.length]!;
-}
+/** Categorical chart slots, in fixed order (see styles.css). The last slot is reserved for "Other". */
+export const SERIES = [1, 2, 3, 4, 5, 6, 7].map((i) => `var(--series-${i})`);
+export const OTHER_COLOR = "var(--series-8)";

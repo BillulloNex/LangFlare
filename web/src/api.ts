@@ -88,6 +88,8 @@ export interface TopRow {
   errors: number;
   total_tokens: number;
   cost: number;
+  first_day: number;
+  last_day: number;
 }
 
 export interface TraceRow {
@@ -204,37 +206,6 @@ export interface NewKeys {
   secretKey: string;
 }
 
-export interface AnthropicStatus {
-  configured: boolean;
-  lastSync: { value: string; updated_at: number } | null;
-}
-
-export interface AnthropicUsageRow {
-  bucket: string;
-  key: string;
-  input_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  output_tokens: number;
-  total_tokens: number;
-  requests: number | null;
-}
-
-export interface AnthropicCostRow {
-  bucket: string;
-  key: string;
-  cost: number;
-  list_cost: number;
-}
-
-export interface AnthropicUsage {
-  from: number;
-  to: number;
-  groupBy: string;
-  usage: AnthropicUsageRow[];
-  cost: AnthropicCostRow[];
-}
-
 // ------------------------------------------------------------------ calls
 
 export const api = {
@@ -279,10 +250,6 @@ export const api = {
       `/api/projects/${encodeURIComponent(id)}/keys/${encodeURIComponent(publicKey)}`,
     ),
 
-  anthropicStatus: () => request<AnthropicStatus>("GET", "/api/anthropic/status"),
-  anthropicSync: () => request<{ usageRows: number; costRows: number }>("POST", "/api/anthropic/sync"),
-  anthropicUsage: (p: { from: number; to: number; groupBy: string; bucket?: "hour" | "day" }) =>
-    request<AnthropicUsage>("GET", `/api/anthropic/usage${qs(p)}`),
 };
 
 export function parseJsonSafe<T>(v: string | null | undefined, fallback: T): T {

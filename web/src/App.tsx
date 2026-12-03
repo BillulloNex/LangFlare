@@ -1,14 +1,17 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { NavLink, Navigate, Route, Routes } from "react-router-dom";
+import { useEffect } from "react";
+import { Navigate, Route, Routes, useParams } from "react-router-dom";
 import { ApiError, api } from "./api";
-import { Logo } from "./components/Logo";
+import { ApplicationLayout, lastProject, rememberProject, useProjects } from "./components/layout";
+import { ErrorState, LoadingState } from "./components/ui";
+import { DashboardPage } from "./pages/Dashboard";
 import { Login } from "./pages/Login";
-import { OverviewPage } from "./pages/Overview";
-import { TracesPage } from "./pages/Traces";
-import { TraceDetailPage } from "./pages/TraceDetail";
-import { SearchPage } from "./pages/Search";
-import { ClaudeOrgPage } from "./pages/ClaudeOrg";
 import { ProjectsPage } from "./pages/Projects";
+import { SessionDetailPage, SessionsPage } from "./pages/Sessions";
+import { SettingsPage } from "./pages/Settings";
+import { TraceDetailPage } from "./pages/TraceDetail";
+import { TracesPage } from "./pages/Traces";
+import { UserDetailPage, UsersPage } from "./pages/Users";
 
 function useSession() {
   return useQuery({
@@ -26,15 +29,32 @@ function useSession() {
   });
 }
 
+/** Opens the last project used, like Langfuse; falls back to the project list. */
+function Home() {
+  const projects = useProjects();
+  if (projects.isLoading) return <LoadingState />;
+  const last = lastProject();
+  const target = projects.data?.data.find((p) => p.id === last) ?? null;
+  return <Navigate to={target ? `/project/${target.id}` : "/projects"} replace />;
+}
+
+function ProjectScope({ children }: { children: React.ReactNode }) {
+  const { projectId = "" } = useParams();
+  const projects = useProjects();
+  useEffect(() => {
+    if (projectId) rememberProject(projectId);
+  }, [projectId]);
+  if (projects.isLoading) return <LoadingState />;
+  if (projects.data && !projects.data.data.some((p) => p.id === projectId)) return <Navigate to="/projects" replace />;
+  return <>{children}</>;
+}
+
 export function App() {
   const session = useSession();
   const qc = useQueryClient();
 
-  if (session.isLoading) return <div className="loading">Loading…</div>;
-  if (session.error) {
-    const msg = session.error instanceof Error ? session.error.message : "Could not reach the API";
-    return <div className="error-box">{msg}</div>;
-  }
+  if (session.isLoading) return <LoadingState />;
+  if (session.error) return <ErrorState error={session.error} />;
   if (session.data === false) return <Login />;
 
   const logout = async () => {
@@ -43,37 +63,23 @@ export function App() {
     qc.setQueryData(["me"], false);
   };
 
+  const scoped = (el: React.ReactNode) => <ProjectScope>{el}</ProjectScope>;
+
   return (
-    <div className="app">
-      <header className="topbar">
-        <NavLink to="/" className="brand">
-          <Logo />
-          LangFlare
-        </NavLink>
-        <nav className="nav">
-          <NavLink to="/" end>
-            Overview
-          </NavLink>
-          <NavLink to="/traces">Traces</NavLink>
-          <NavLink to="/search">Search</NavLink>
-          <NavLink to="/claude">Claude Org</NavLink>
-          <NavLink to="/projects">Projects</NavLink>
-        </nav>
-        <button className="small" onClick={logout}>
-          Log out
-        </button>
-      </header>
-      <main className="main">
-        <Routes>
-          <Route path="/" element={<OverviewPage />} />
-          <Route path="/traces" element={<TracesPage />} />
-          <Route path="/projects/:projectId/traces/:traceId" element={<TraceDetailPage />} />
-          <Route path="/search" element={<SearchPage />} />
-          <Route path="/claude" element={<ClaudeOrgPage />} />
-          <Route path="/projects" element={<ProjectsPage />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </main>
-    </div>
+    <ApplicationLayout onLogout={logout}>
+      <Routes>
+        <Route path="/" element={<Home />} />
+        <Route path="/projects" element={<ProjectsPage />} />
+        <Route path="/project/:projectId" element={scoped(<DashboardPage />)} />
+        <Route path="/project/:projectId/traces" element={scoped(<TracesPage />)} />
+        <Route path="/project/:projectId/traces/:traceId" element={scoped(<TraceDetailPage />)} />
+        <Route path="/project/:projectId/sessions" element={scoped(<SessionsPage />)} />
+        <Route path="/project/:projectId/sessions/:sessionId" element={scoped(<SessionDetailPage />)} />
+        <Route path="/project/:projectId/users" element={scoped(<UsersPage />)} />
+        <Route path="/project/:projectId/users/:userId" element={scoped(<UserDetailPage />)} />
+        <Route path="/project/:projectId/settings" element={scoped(<SettingsPage />)} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </ApplicationLayout>
   );
 }

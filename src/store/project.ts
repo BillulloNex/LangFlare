@@ -741,7 +741,7 @@ export class ProjectStore extends DurableObject<Env> {
     return this.sql
       .exec(
         `SELECT value, SUM(observations) AS observations, SUM(generations) AS generations, SUM(errors) AS errors,
-                SUM(total_tokens) AS total_tokens, SUM(cost) AS cost
+                SUM(total_tokens) AS total_tokens, SUM(cost) AS cost, MIN(day) AS first_day, MAX(day) AS last_day
          FROM rollup_daily_dim WHERE dim = ? AND day >= ? AND day < ?
          GROUP BY value ORDER BY cost DESC, total_tokens DESC, observations DESC LIMIT ?`,
         q.dim,

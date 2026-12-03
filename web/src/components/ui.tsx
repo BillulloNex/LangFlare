@@ -1,165 +1,136 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { fmtNum, fmtUsd } from "../format";
+import { CheckIcon, ClipboardDocumentIcon } from "@heroicons/react/16/solid";
+import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { Badge } from "../catalyst/badge";
+import { Button } from "../catalyst/button";
+import { Divider } from "../catalyst/divider";
+import { Select } from "../catalyst/select";
+import { Text } from "../catalyst/text";
 
-export const RANGES = [
-  { id: "24h", label: "24h", ms: 86_400_000, bucket: "hour" as const },
-  { id: "7d", label: "7d", ms: 7 * 86_400_000, bucket: "day" as const },
-  { id: "30d", label: "30d", ms: 30 * 86_400_000, bucket: "day" as const },
-  { id: "90d", label: "90d", ms: 90 * 86_400_000, bucket: "day" as const },
-];
-
-export type RangeId = (typeof RANGES)[number]["id"];
-
-/** Stable range: `to` is rounded to the minute so query keys don't change every render. */
-export function rangeFor(id: RangeId): { from: number; to: number; bucket: "hour" | "day" } {
-  const r = RANGES.find((x) => x.id === id) ?? RANGES[1]!;
-  const to = Math.ceil(Date.now() / 60_000) * 60_000;
-  return { from: to - r.ms, to, bucket: r.bucket };
-}
-
-export function useStoredState<T extends string>(key: string, initial: T): [T, (v: T) => void] {
-  const [value, setValue] = useState<T>(() => {
-    try {
-      return (localStorage.getItem(`lf:${key}`) as T | null) ?? initial;
-    } catch {
-      return initial;
-    }
-  });
-  useEffect(() => {
-    try {
-      localStorage.setItem(`lf:${key}`, value);
-    } catch {
-      // ignore
-    }
-  }, [key, value]);
-  return [value, setValue];
-}
-
-export function Segmented<T extends string>(props: {
-  value: T;
-  options: { value: T; label: string }[];
-  onChange: (v: T) => void;
-}) {
+export function Stat({ title, value, detail }: { title: string; value: string; detail?: React.ReactNode }) {
   return (
-    <div className="segmented" role="group">
-      {props.options.map((o) => (
-        <button
-          key={o.value}
-          type="button"
-          className={o.value === props.value ? "on" : ""}
-          onClick={() => props.onChange(o.value)}
-        >
-          {o.label}
-        </button>
-      ))}
+    <div>
+      <Divider />
+      <div className="mt-6 text-lg/6 font-medium sm:text-sm/6">{title}</div>
+      <div className="mt-3 text-3xl/8 font-semibold sm:text-2xl/8">{value}</div>
+      {detail ? <div className="mt-3 text-sm/6 text-zinc-500 sm:text-xs/6 dark:text-zinc-400">{detail}</div> : null}
     </div>
   );
 }
 
-export function RangePicker(props: { value: RangeId; onChange: (v: RangeId) => void }) {
+export function LoadingState({ label = "Loading…" }: { label?: string }) {
+  return <Text className="py-10 text-center">{label}</Text>;
+}
+
+export function ErrorState({ error }: { error: unknown }) {
+  const message = error instanceof Error ? error.message : String(error);
   return (
-    <Segmented
-      value={props.value}
-      options={RANGES.map((r) => ({ value: r.id, label: r.label }))}
-      onChange={props.onChange}
-    />
+    <div className="my-6 rounded-lg bg-red-500/10 px-4 py-3 text-sm/6 text-red-700 dark:text-red-400">{message}</div>
   );
 }
 
-export function Tile(props: { label: string; value: ReactNode; sub?: ReactNode }) {
+export function EmptyState({ title, children }: { title: string; children?: React.ReactNode }) {
   return (
-    <div className="tile">
-      <div className="label">{props.label}</div>
-      <div className="value">{props.value}</div>
-      {props.sub !== undefined && <div className="sub">{props.sub}</div>}
+    <div className="my-6 rounded-lg border border-dashed border-zinc-950/10 px-6 py-10 text-center dark:border-white/10">
+      <div className="text-sm/6 font-medium">{title}</div>
+      {children ? <div className="mt-1 text-sm/6 text-zinc-500 dark:text-zinc-400">{children}</div> : null}
     </div>
   );
 }
 
-export function TypeBadge({ type }: { type: string }) {
-  return <span className={`badge t-${type}`}>{type.toLowerCase()}</span>;
-}
-
-export function Loading() {
-  return <div className="loading">Loading…</div>;
-}
-
-export function ErrorBox({ error }: { error: unknown }) {
-  return <div className="error-box">{error instanceof Error ? error.message : String(error)}</div>;
-}
-
-export function Empty({ children }: { children: ReactNode }) {
-  return <div className="empty">{children}</div>;
-}
-
-export interface TopTableRow {
-  value: string;
-  observations: number;
-  generations: number;
-  errors: number;
-  total_tokens: number;
-  cost: number;
-}
-
-export function TopTable(props: {
-  rows: TopTableRow[] | undefined;
-  label: string;
-  render?: (value: string) => ReactNode;
-  showGenerations?: boolean;
-}) {
-  if (!props.rows) return <Loading />;
-  if (props.rows.length === 0) return <Empty>No data in this range.</Empty>;
+export function CopyButton({ value, label = "Copy" }: { value: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
   return (
-    <div className="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>{props.label}</th>
-            <th className="num">{props.showGenerations ? "LLM calls" : "Count"}</th>
-            <th className="num">Tokens</th>
-            <th className="num">Cost</th>
-          </tr>
-        </thead>
-        <tbody>
-          {props.rows.map((r) => (
-            <tr key={r.value}>
-              <td className="truncate" title={r.value}>
-                {props.render ? props.render(r.value) : r.value}
-                {r.errors > 0 && (
-                  <>
-                    {" "}
-                    <span className="badge err">{fmtNum(r.errors)} err</span>
-                  </>
-                )}
-              </td>
-              <td className="num">{fmtNum(props.showGenerations ? r.generations : r.observations)}</td>
-              <td className="num">{fmtNum(r.total_tokens)}</td>
-              <td className="num">{fmtUsd(r.cost)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
-  const [done, setDone] = useState(false);
-  return (
-    <button
-      type="button"
-      className="small"
+    <Button
+      plain
       onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(text);
-          setDone(true);
-          setTimeout(() => setDone(false), 1500);
-        } catch {
-          // clipboard unavailable
-        }
+        await navigator.clipboard.writeText(value);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
       }}
     >
-      {done ? "Copied" : label}
-    </button>
+      {copied ? <CheckIcon /> : <ClipboardDocumentIcon />}
+      {copied ? "Copied" : label}
+    </Button>
+  );
+}
+
+export function CodeBlock({ code }: { code: string }) {
+  return (
+    <div className="relative rounded-lg bg-zinc-950/5 dark:bg-white/5">
+      <div className="absolute top-1 right-1">
+        <CopyButton value={code} />
+      </div>
+      <pre className="overflow-x-auto p-4 pr-24 font-mono text-xs/5 text-zinc-800 dark:text-zinc-200">{code}</pre>
+    </div>
+  );
+}
+
+const TYPE_COLORS: Record<string, React.ComponentProps<typeof Badge>["color"]> = {
+  GENERATION: "orange",
+  AGENT: "violet",
+  TOOL: "sky",
+  SPAN: "zinc",
+  EVENT: "zinc",
+  CHAIN: "teal",
+  RETRIEVER: "emerald",
+  EMBEDDING: "pink",
+  EVALUATOR: "lime",
+  GUARDRAIL: "amber",
+};
+
+export function TypeBadge({ type }: { type: string }) {
+  return <Badge color={TYPE_COLORS[type] ?? "zinc"}>{type.charAt(0) + type.slice(1).toLowerCase()}</Badge>;
+}
+
+export function LevelBadge({ level }: { level: string }) {
+  if (level === "ERROR") return <Badge color="red">Error</Badge>;
+  if (level === "WARNING") return <Badge color="amber">Warning</Badge>;
+  return null;
+}
+
+// ------------------------------------------------------------------ time range (kept in the URL)
+
+export const RANGES = {
+  "24h": { label: "Past 24 hours", ms: 86_400_000, bucket: "hour" as const },
+  "7d": { label: "Past 7 days", ms: 7 * 86_400_000, bucket: "day" as const },
+  "30d": { label: "Past 30 days", ms: 30 * 86_400_000, bucket: "day" as const },
+  "90d": { label: "Past 90 days", ms: 90 * 86_400_000, bucket: "day" as const },
+};
+export type RangeKey = keyof typeof RANGES;
+
+export function useRange(defaultKey: RangeKey = "7d") {
+  const [params, setParams] = useSearchParams();
+  const raw = params.get("range");
+  const key: RangeKey = raw && raw in RANGES ? (raw as RangeKey) : defaultKey;
+  const range = RANGES[key];
+  // Round "now" to the minute so the query key is stable across renders.
+  const to = Math.ceil(Date.now() / 60_000) * 60_000;
+  return {
+    key,
+    from: to - range.ms,
+    to,
+    bucket: range.bucket,
+    setKey: (k: RangeKey) =>
+      setParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("range", k);
+          return next;
+        },
+        { replace: true },
+      ),
+  };
+}
+
+export function RangeSelect({ value, onChange }: { value: RangeKey; onChange: (k: RangeKey) => void }) {
+  return (
+    <Select aria-label="Time range" value={value} onChange={(e) => onChange(e.target.value as RangeKey)}>
+      {Object.entries(RANGES).map(([k, r]) => (
+        <option key={k} value={k}>
+          {r.label}
+        </option>
+      ))}
+    </Select>
   );
 }

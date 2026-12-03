@@ -1,6 +1,4 @@
 import {
-  Area,
-  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
@@ -9,120 +7,175 @@ import {
   Tooltip,
   XAxis,
   YAxis,
+  type TooltipContentProps,
 } from "recharts";
-import { fmtDay, fmtNum, fmtUsd, seriesColor } from "../format";
-import { Empty } from "./ui";
+import type { NameType, ValueType } from "recharts/types/component/DefaultTooltipContent";
+import type { RollupRow } from "../api";
+import { OTHER_COLOR, SERIES, fmtDay, fmtNum, fmtUsd } from "../format";
 
-export interface StackPoint {
-  bucket: number;
-  [key: string]: number;
+export interface SeriesDef {
+  key: string;
+  label: string;
+  color: string;
 }
 
-/** Pivots long rows (bucket, key, value) into chart points with one column per key, top-N keys kept. */
-export function pivot<R extends { bucket: number | string; key: string }>(
-  rows: R[],
-  value: (r: R) => number,
-  maxKeys = 8,
-  bucketToMs: (b: R["bucket"]) => number = (b) => Number(b),
-): { points: StackPoint[]; keys: string[] } {
+export interface Stacked {
+  rows: Record<string, number>[];
+  series: SeriesDef[];
+}
+
+const MAX_SERIES = SERIES.length;
+
+/**
+ * Pivots rollup rows (bucket x key) into chart rows, keeping the largest keys as their own
+ * series (colored in fixed slot order by total, so a key keeps its color) and folding the rest
+ * into "Other".
+ */
+export function pivotByKey(
+  series: RollupRow[],
+  metric: (r: RollupRow) => number,
+  labelOf: (key: string) => string,
+  buckets: number[],
+): Stacked {
   const totals = new Map<string, number>();
-  for (const r of rows) totals.set(r.key || "(none)", (totals.get(r.key || "(none)") ?? 0) + value(r));
-  const ranked = [...totals.entries()].sort((a, b) => b[1] - a[1]).map(([k]) => k);
-  const keep = new Set(ranked.slice(0, maxKeys));
-  const hasOther = ranked.length > maxKeys;
-  const byBucket = new Map<number, StackPoint>();
-  for (const r of rows) {
-    const b = bucketToMs(r.bucket);
-    const point = byBucket.get(b) ?? { bucket: b };
-    const k0 = r.key || "(none)";
-    const k = keep.has(k0) ? k0 : "Other";
-    point[k] = (point[k] ?? 0) + value(r);
-    byBucket.set(b, point);
+  for (const r of series) totals.set(r.key, (totals.get(r.key) ?? 0) + metric(r));
+  const ranked = [...totals.entries()].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+  const keep = ranked.slice(0, ranked.length > MAX_SERIES ? MAX_SERIES - 1 : MAX_SERIES).map(([k]) => k);
+  const hasOther = ranked.length > keep.length;
+  const defs: SeriesDef[] = keep
+    .map((k, i) => ({ key: `s${i}`, label: labelOf(k), color: SERIES[i]! }))
+    .concat(hasOther ? [{ key: "other", label: "Other", color: OTHER_COLOR }] : []);
+  const slot = new Map(keep.map((k, i) => [k, `s${i}`]));
+  const byBucket = new Map<number, Record<string, number>>(buckets.map((b) => [b, { bucket: b }]));
+  for (const r of series) {
+    const row = byBucket.get(Number(r.bucket)) ?? { bucket: Number(r.bucket) };
+    const s = slot.get(r.key) ?? (hasOther ? "other" : null);
+    if (s) row[s] = (row[s] ?? 0) + metric(r);
+    byBucket.set(Number(r.bucket), row);
   }
-  const keys = ranked.slice(0, maxKeys);
-  if (hasOther) keys.push("Other");
-  const points = [...byBucket.values()].sort((a, b) => a.bucket - b.bucket);
-  for (const p of points) for (const k of keys) p[k] ??= 0;
-  return { points, keys };
+  return { rows: [...byBucket.values()].sort((a, b) => a.bucket! - b.bucket!), series: defs };
 }
 
-const axisStyle = { fontSize: 11 };
+export function bucketsBetween(from: number, to: number, bucket: "hour" | "day"): number[] {
+  const size = bucket === "hour" ? 3_600_000 : 86_400_000;
+  const out: number[] = [];
+  for (let t = Math.floor(from / size) * size; t < to; t += size) out.push(t);
+  return out;
+}
 
-export function StackedBars(props: {
-  points: StackPoint[];
-  keys: string[];
-  labelFor?: (key: string) => string;
+function ChartTooltip({
+  active,
+  payload,
+  label,
+  series,
+  format,
+  bucket,
+}: {
+  active?: boolean;
+  payload?: ReadonlyArray<{ dataKey?: unknown; value?: unknown }>;
+  label?: unknown;
+  series: SeriesDef[];
+  format: (v: number) => string;
   bucket: "hour" | "day";
-  format: "usd" | "num";
-  height?: number;
 }) {
-  if (props.points.length === 0) return <Empty>No data in this range.</Empty>;
-  const fmt = props.format === "usd" ? fmtUsd : fmtNum;
-  const label = props.labelFor ?? ((k: string) => k);
+  if (!active || !payload?.length) return null;
+  const values = new Map(payload.map((p) => [String(p.dataKey), Number(p.value ?? 0)]));
+  const total = [...values.values()].reduce((a, b) => a + b, 0);
   return (
-    <ResponsiveContainer width="100%" height={props.height ?? 260}>
-      <BarChart data={props.points} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
-        <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-        <XAxis
-          dataKey="bucket"
-          tickFormatter={(v: number) => fmtDay(v, props.bucket)}
-          tick={axisStyle}
-          stroke="var(--border)"
-          minTickGap={16}
-        />
-        <YAxis tickFormatter={(v: number) => fmt(v)} tick={axisStyle} stroke="var(--border)" width={56} />
-        <Tooltip
-          formatter={(v, name) => [fmt(Number(v)), label(String(name))]}
-          labelFormatter={(v) => fmtDay(Number(v), props.bucket)}
-          cursor={{ fill: "var(--surface-2)" }}
-        />
-        <Legend formatter={(v: string) => label(v)} wrapperStyle={{ fontSize: 12 }} />
-        {props.keys.map((k, i) => (
-          <Bar key={k} dataKey={k} stackId="a" fill={seriesColor(i)} isAnimationActive={false} />
-        ))}
-      </BarChart>
-    </ResponsiveContainer>
+    <div className="min-w-48 rounded-lg bg-white p-3 text-xs/5 shadow-lg ring-1 ring-zinc-950/10 dark:bg-zinc-800 dark:ring-white/10">
+      <div className="mb-1 font-medium text-zinc-950 dark:text-white">{fmtDay(Number(label), bucket)}</div>
+      {[...series].reverse().map((s) =>
+        values.get(s.key) ? (
+          <div key={s.key} className="flex items-center justify-between gap-4">
+            <span className="flex min-w-0 items-center gap-2 text-zinc-600 dark:text-zinc-300">
+              <span className="size-2 shrink-0 rounded-xs" style={{ background: s.color }} />
+              <span className="truncate">{s.label}</span>
+            </span>
+            <span className="font-medium text-zinc-950 tabular-nums dark:text-white">{format(values.get(s.key)!)}</span>
+          </div>
+        ) : null,
+      )}
+      {series.length > 1 ? (
+        <div className="mt-1 flex justify-between border-t border-zinc-950/5 pt-1 font-medium text-zinc-950 dark:border-white/10 dark:text-white">
+          <span>Total</span>
+          <span className="tabular-nums">{format(total)}</span>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
-export function StackedArea(props: {
-  points: StackPoint[];
-  keys: { key: string; label: string }[];
+export function StackedBars({
+  data,
+  bucket,
+  format,
+  height = 260,
+}: {
+  data: Stacked;
   bucket: "hour" | "day";
+  format: (v: number) => string;
   height?: number;
 }) {
-  if (props.points.length === 0) return <Empty>No data in this range.</Empty>;
-  const labels = new Map(props.keys.map((k) => [k.key, k.label]));
   return (
-    <ResponsiveContainer width="100%" height={props.height ?? 260}>
-      <AreaChart data={props.points} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
-        <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-        <XAxis
-          dataKey="bucket"
-          tickFormatter={(v: number) => fmtDay(v, props.bucket)}
-          tick={axisStyle}
-          stroke="var(--border)"
-          minTickGap={16}
-        />
-        <YAxis tickFormatter={(v: number) => fmtNum(v)} tick={axisStyle} stroke="var(--border)" width={56} />
-        <Tooltip
-          formatter={(v, name) => [fmtNum(Number(v)), labels.get(String(name)) ?? String(name)]}
-          labelFormatter={(v) => fmtDay(Number(v), props.bucket)}
-        />
-        <Legend formatter={(v: string) => labels.get(v) ?? v} wrapperStyle={{ fontSize: 12 }} />
-        {props.keys.map((k, i) => (
-          <Area
-            key={k.key}
-            type="monotone"
-            dataKey={k.key}
-            stackId="a"
-            stroke={seriesColor(i)}
-            fill={seriesColor(i)}
-            fillOpacity={0.35}
-            isAnimationActive={false}
+    <div style={{ height }} className="w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <BarChart data={data.rows} margin={{ top: 8, right: 8, bottom: 0, left: 0 }} barCategoryGap="20%">
+          <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
+          <XAxis
+            dataKey="bucket"
+            tickFormatter={(v) => fmtDay(Number(v), bucket)}
+            tick={{ fill: "var(--chart-axis)", fontSize: 11 }}
+            tickLine={false}
+            axisLine={false}
+            minTickGap={24}
           />
-        ))}
-      </AreaChart>
-    </ResponsiveContainer>
+          <YAxis
+            tickFormatter={(v) => format(Number(v))}
+            tick={{ fill: "var(--chart-axis)", fontSize: 11 }}
+            tickLine={false}
+            axisLine={false}
+            width={56}
+          />
+          <Tooltip
+            cursor={{ fill: "var(--chart-grid)", opacity: 0.5 }}
+            content={(props: TooltipContentProps<ValueType, NameType>) => (
+              <ChartTooltip
+                active={props.active}
+                payload={props.payload as ReadonlyArray<{ dataKey?: unknown; value?: unknown }>}
+                label={props.label}
+                series={data.series}
+                format={format}
+                bucket={bucket}
+              />
+            )}
+          />
+          {data.series.length > 1 ? (
+            <Legend
+              verticalAlign="top"
+              align="left"
+              height={32}
+              iconType="square"
+              iconSize={8}
+              wrapperStyle={{ fontSize: 12, color: "var(--chart-axis)" }}
+            />
+          ) : null}
+          {data.series.map((s, i) => (
+            <Bar
+              key={s.key}
+              dataKey={s.key}
+              name={s.label}
+              stackId="a"
+              fill={s.color}
+              stroke="var(--chart-surface, transparent)"
+              radius={i === data.series.length - 1 ? [4, 4, 0, 0] : 0}
+              maxBarSize={36}
+            />
+          ))}
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
   );
 }
+
+export const usd = (v: number) => fmtUsd(v);
+export const tokens = (v: number) => fmtNum(v);

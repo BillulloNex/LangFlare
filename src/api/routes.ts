@@ -227,6 +227,8 @@ api.get("/api/top", async (c) => {
     for (const f of ["observations", "generations", "errors", "total_tokens", "cost"]) {
       acc[f] = Number(acc[f] ?? 0) + Number(row[f] ?? 0);
     }
+    acc.first_day = Math.min(Number(acc.first_day ?? Infinity), Number(row.first_day));
+    acc.last_day = Math.max(Number(acc.last_day ?? 0), Number(row.last_day));
     merged.set(String(row.value), acc);
   }
   const data = [...merged.values()]

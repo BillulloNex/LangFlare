@@ -1,5 +1,6 @@
 import {
   ArrowRightStartOnRectangleIcon,
+  CheckIcon,
   ChevronDownIcon,
   ChevronUpIcon,
   PlusIcon,
@@ -16,7 +17,6 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { useLocation, useParams } from "react-router-dom";
 import { api, type Project } from "../api";
-import { Avatar } from "../catalyst/avatar";
 import {
   Dropdown,
   DropdownButton,
@@ -70,21 +70,12 @@ export function lastProject(): string | null {
   }
 }
 
-function initials(name: string): string {
-  const parts = name.split(/[\s._-]+/).filter(Boolean);
-  return ((parts[0]?.[0] ?? "") + (parts[1]?.[0] ?? "")).toUpperCase() || "?";
-}
-
 function ProjectSwitcher({ current }: { current: Project | undefined }) {
   const projects = useProjects();
   return (
     <Dropdown>
       <DropdownButton as={SidebarItem}>
-        {current ? (
-          <Avatar initials={initials(current.name)} className="bg-amber-500 text-zinc-950" square />
-        ) : (
-          <Logo data-slot="avatar" className="size-6 sm:size-5" />
-        )}
+        <Logo data-slot="avatar" className="size-6 sm:size-5" />
         <SidebarLabel>{current?.name ?? "BeeTrace"}</SidebarLabel>
         <ChevronDownIcon />
       </DropdownButton>
@@ -98,8 +89,12 @@ function ProjectSwitcher({ current }: { current: Project | undefined }) {
           <DropdownHeading>Projects</DropdownHeading>
           {(projects.data?.data ?? []).map((p) => (
             <DropdownItem key={p.id} href={`/project/${p.id}`}>
-              <Avatar slot="icon" initials={initials(p.name)} className="bg-amber-500 text-zinc-950" square />
               <DropdownLabel>{p.name}</DropdownLabel>
+              {p.id === current?.id ? (
+                <span className="col-start-5 row-start-1 flex justify-self-end">
+                  <CheckIcon className="size-4 fill-current" aria-label="current project" />
+                </span>
+              ) : null}
             </DropdownItem>
           ))}
         </DropdownSection>

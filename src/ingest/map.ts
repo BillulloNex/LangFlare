@@ -307,9 +307,11 @@ function extractModelParameters(attrs: Attributes): Record<string, unknown> | nu
   }
   const invocation = toRecord(attrs["llm.invocation_parameters"]);
   if (invocation) Object.assign(params, invocation);
-  // Claude Code / Anthropic pricing-tier inputs.
+  // Claude Code / Anthropic pricing-tier inputs. Claude Code's native tracing sets them as plain
+  // attributes; the Langfuse Claude Code hook puts them under observation metadata.
   for (const k of ["speed", "effort", "service_tier"]) {
-    if (attrs[k] !== undefined && params[k] === undefined) params[k] = attrs[k];
+    const v = attrs[k] ?? attrs[`langfuse.observation.metadata.${k}`] ?? toRecord(attrs["langfuse.observation.metadata"])?.[k];
+    if (v !== undefined && v !== null && params[k] === undefined) params[k] = v;
   }
   return Object.keys(params).length > 0 ? params : null;
 }

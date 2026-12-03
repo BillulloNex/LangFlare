@@ -55,10 +55,12 @@ export function pivotByKey(
   return { rows: [...byBucket.values()].sort((a, b) => a.bucket! - b.bucket!), series: defs };
 }
 
+/** Bucket starts between from and to; day buckets start at local midnight (matches the API's tz param). */
 export function bucketsBetween(from: number, to: number, bucket: "hour" | "day"): number[] {
   const size = bucket === "hour" ? 3_600_000 : 86_400_000;
+  const shift = bucket === "day" ? new Date().getTimezoneOffset() * 60_000 : 0;
   const out: number[] = [];
-  for (let t = Math.floor(from / size) * size; t < to; t += size) out.push(t);
+  for (let t = Math.floor((from - shift) / size) * size + shift; t < to; t += size) out.push(t);
   return out;
 }
 

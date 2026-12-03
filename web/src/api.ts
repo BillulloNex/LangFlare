@@ -231,7 +231,7 @@ export const api = {
   logout: () => request<{ ok: boolean }>("POST", "/api/auth/logout"),
 
   overview: (p: { from: number; to: number; bucket?: "hour" | "day"; groupBy?: string; projectId?: string }) =>
-    request<Overview>("GET", `/api/overview${qs(p)}`),
+    request<Overview>("GET", `/api/overview${qs({ ...p, tz: new Date().getTimezoneOffset() })}`),
   top: (p: { from: number; to: number; dim: string; limit?: number; projectId?: string }) =>
     request<{ dim: string; data: TopRow[] }>("GET", `/api/top${qs(p)}`),
   traces: (p: {

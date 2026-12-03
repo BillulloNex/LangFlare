@@ -68,6 +68,8 @@ export interface RollupQuery {
   to: number;
   bucket: "hour" | "day";
   groupBy?: "model" | "type" | "environment" | null;
+  /** Viewer's offset from UTC in minutes (JS getTimezoneOffset), so day buckets follow local midnight. */
+  tzOffsetMin?: number;
 }
 
 const ROLLUP_COLUMNS = [
@@ -827,9 +829,11 @@ export class ProjectStore extends DurableObject<Env> {
   async rollups(q: RollupQuery): Promise<Row[]> {
     const size = q.bucket === "day" ? DAY : HOUR;
     const key = q.groupBy === "model" || q.groupBy === "type" || q.groupBy === "environment" ? q.groupBy : "''";
+    // Local midnight = UTC midnight + offset (getTimezoneOffset is UTC minus local, e.g. 300 for EST).
+    const shift = q.bucket === "day" ? Math.round(Math.max(-840, Math.min(840, q.tzOffsetMin ?? 0))) * 60_000 : 0;
     return this.sql
       .exec(
-        `SELECT (hour / ${size}) * ${size} AS bucket, ${key} AS key,
+        `SELECT ((hour - ${shift}) / ${size}) * ${size} + ${shift} AS bucket, ${key} AS key,
            ${ROLLUP_COLUMNS.map((c) => `SUM(${c}) AS ${c}`).join(", ")}
          FROM rollup_hourly WHERE hour >= ? AND hour < ?
          GROUP BY bucket, key ORDER BY bucket`,

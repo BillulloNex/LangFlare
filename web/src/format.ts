@@ -69,7 +69,7 @@ export function fmtDay(ms: number, bucket: "hour" | "day" = "day"): string {
   const d = new Date(ms);
   return bucket === "hour"
     ? d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit" })
-    : d.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+    : d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
 export function shortId(id: string | null | undefined, n = 8): string {

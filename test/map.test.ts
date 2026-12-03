@@ -202,3 +202,18 @@ describe("custom model prices", () => {
     expect(r.total).toBeCloseTo(0.002, 12);
   });
 });
+
+describe("fast mode from the Langfuse Claude Code hook", () => {
+  it("reads speed from observation metadata for pricing tiers", () => {
+    const attrs = {
+      "langfuse.observation.type": "generation",
+      "langfuse.observation.model.name": "claude-opus-5-5",
+      "langfuse.observation.usage_details": '{"input":1000,"output":100}',
+    };
+    const normal = mapSpan(span({ ...attrs, "langfuse.observation.metadata.speed": "normal" }), {}, scope, ctx)!;
+    const fast = mapSpan(span({ ...attrs, "langfuse.observation.metadata.speed": "fast" }), {}, scope, ctx)!;
+    expect(normal.pricingTier).toBe("Standard");
+    expect(fast.pricingTier).toBe("Fast mode");
+    expect(fast.totalCost).toBeGreaterThan(normal.totalCost);
+  });
+});

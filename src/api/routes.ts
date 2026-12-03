@@ -280,7 +280,15 @@ api.get("/api/overview", async (c) => {
   const projects = (await listProjects(c.env)).filter((p) => !q.projectId || p.id === q.projectId);
   const perProject = await Promise.all(
     projects.map(async (p) => {
-      const result = await rows(store(c.env, p.id).rollups({ from, to, bucket, groupBy: groupBy === "project" ? null : groupBy }));
+      const result = await rows(
+        store(c.env, p.id).rollups({
+          from,
+          to,
+          bucket,
+          groupBy: groupBy === "project" ? null : groupBy,
+          tzOffsetMin: Number(q.tz ?? 0) || 0,
+        }),
+      );
       return result.map((r): Row => ({ ...r, key: groupBy === "project" ? p.id : r.key }));
     }),
   );

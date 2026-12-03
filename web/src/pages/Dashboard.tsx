@@ -157,7 +157,7 @@ export function DashboardPage() {
             <section>
               <Subheading>Top users</Subheading>
               {users.data && users.data.data.length === 0 ? <Text className="mt-4">No user ids reported.</Text> : null}
-              <Table dense className="mt-4">
+              <Table dense className={users.data && users.data.data.length === 0 ? "hidden" : "mt-4"}>
                 <TableHead>
                   <TableRow>
                     <TableHeader>User</TableHeader>

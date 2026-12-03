@@ -93,6 +93,15 @@ wrangler secret put ADMIN_PASSWORD
 
 The long-term Iceberg archive is optional. Create a Basin Pipelines stream from `schema/archive-stream.json` with an R2 Data Catalog sink, then add `"pipelines": [{ "binding": "ARCHIVE", "stream": "<stream-id>" }]` to `wrangler.jsonc`.
 
+## Running alongside Langfuse (Claude Code Org)
+
+The Claude Team's Claude Code sends traces to the proxy in `proxy/claude-code` (its address is set in the team's managed settings on claude.ai). The proxy forwards to Langfuse (`LANGFUSE_BASE_URL`) and mirrors every request to BeeTrace (`MIRROR_BASE_URL`) in the background; Claude Code only sees Langfuse's response.
+
+1. Compare the two (complete hours since mirroring began, per model: calls, token types, cost):
+   `BEETRACE_ADMIN_PASSWORD=... python3 scripts/compare-with-langfuse.py --since 2026-12-03T02:00:00Z`
+2. When it prints `MATCH` for a few days, switch the proxy to BeeTrace only: in `proxy/claude-code/wrangler.jsonc` set `LANGFUSE_BASE_URL` to `https://trace.beenex.company`, delete `MIRROR_BASE_URL`, push to `main`.
+3. To stop mirroring instead, delete `MIRROR_BASE_URL` and push.
+
 ## Not yet supported
 
 - Langfuse's legacy batch ingestion API (`/api/public/ingestion`). Current Langfuse SDKs use OTLP.

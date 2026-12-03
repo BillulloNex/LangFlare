@@ -52,7 +52,7 @@ export function useProject(): { projectId: string; project: Project | undefined 
   return { projectId, project: projects.data?.data.find((p) => p.id === projectId) };
 }
 
-const LAST_PROJECT_KEY = "langflare:lastProject";
+const LAST_PROJECT_KEY = "beetrace:lastProject";
 
 export function rememberProject(id: string) {
   try {
@@ -81,11 +81,11 @@ function ProjectSwitcher({ current }: { current: Project | undefined }) {
     <Dropdown>
       <DropdownButton as={SidebarItem}>
         {current ? (
-          <Avatar initials={initials(current.name)} className="bg-orange-500 text-white" square />
+          <Avatar initials={initials(current.name)} className="bg-amber-500 text-zinc-950" square />
         ) : (
           <Logo data-slot="avatar" className="size-6 sm:size-5" />
         )}
-        <SidebarLabel>{current?.name ?? "LangFlare"}</SidebarLabel>
+        <SidebarLabel>{current?.name ?? "BeeTrace"}</SidebarLabel>
         <ChevronDownIcon />
       </DropdownButton>
       <DropdownMenu className="min-w-80 lg:min-w-64" anchor="bottom start">
@@ -98,7 +98,7 @@ function ProjectSwitcher({ current }: { current: Project | undefined }) {
           <DropdownHeading>Projects</DropdownHeading>
           {(projects.data?.data ?? []).map((p) => (
             <DropdownItem key={p.id} href={`/project/${p.id}`}>
-              <Avatar slot="icon" initials={initials(p.name)} className="bg-orange-500 text-white" square />
+              <Avatar slot="icon" initials={initials(p.name)} className="bg-amber-500 text-zinc-950" square />
               <DropdownLabel>{p.name}</DropdownLabel>
             </DropdownItem>
           ))}
@@ -129,7 +129,7 @@ export function ApplicationLayout({ onLogout, children }: { onLogout: () => void
           <NavbarSection>
             <NavbarItem href={base ?? "/projects"}>
               <Logo data-slot="avatar" className="size-6" />
-              <NavbarLabel>{current?.name ?? "LangFlare"}</NavbarLabel>
+              <NavbarLabel>{current?.name ?? "BeeTrace"}</NavbarLabel>
             </NavbarItem>
           </NavbarSection>
           <NavbarSpacer />
@@ -193,7 +193,7 @@ export function ApplicationLayout({ onLogout, children }: { onLogout: () => void
                   <Logo className="size-6" />
                   <span className="min-w-0">
                     <span className="block truncate text-sm/5 font-medium text-zinc-950 dark:text-white">
-                      LangFlare
+                      BeeTrace
                     </span>
                     <span className="block truncate text-xs/5 font-normal text-zinc-500 dark:text-zinc-400">
                       Admin

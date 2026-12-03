@@ -32,7 +32,7 @@ export function Login() {
     <AuthLayout>
       <form onSubmit={submit} className="grid w-full max-w-sm grid-cols-1 gap-8">
         <Logo className="size-9" />
-        <Heading>Sign in to LangFlare</Heading>
+        <Heading>Sign in to BeeTrace</Heading>
         <Field>
           <Label>Admin password</Label>
           <Input

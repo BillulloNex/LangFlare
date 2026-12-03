@@ -95,7 +95,7 @@ export function SettingsPage() {
             {project.keys.map((k) => (
               <TableRow key={k.public_key}>
                 <TableCell className="font-mono text-xs">{k.public_key}</TableCell>
-                <TableCell>{k.hash_scheme === "langfuse" ? <Badge color="blue">Imported from Langfuse</Badge> : <Badge>LangFlare</Badge>}</TableCell>
+                <TableCell>{k.hash_scheme === "langfuse" ? <Badge color="blue">Imported from Langfuse</Badge> : <Badge>BeeTrace</Badge>}</TableCell>
                 <TableCell className="text-zinc-500">{fmtRelative(k.created_at)}</TableCell>
                 <TableCell className="text-right">
                   <Button plain onClick={() => setRevoking(k)}>

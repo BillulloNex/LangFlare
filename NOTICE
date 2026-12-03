@@ -1,4 +1,4 @@
-LangFlare includes material derived from Langfuse (https://github.com/langfuse/langfuse):
+BeeTrace includes material derived from Langfuse (https://github.com/langfuse/langfuse):
 
 - src/pricing/model-prices.json is derived from worker/src/constants/default-model-prices.json.
 - The OTLP attribute mapping (src/ingest) and pricing-tier logic (src/pricing) follow the

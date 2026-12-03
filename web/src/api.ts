@@ -1,4 +1,4 @@
-/** Typed client for the LangFlare dashboard API (see src/api/routes.ts in the Worker). */
+/** Typed client for the BeeTrace dashboard API (see src/api/routes.ts in the Worker). */
 
 export class ApiError extends Error {
   constructor(

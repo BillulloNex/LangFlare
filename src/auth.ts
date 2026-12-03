@@ -90,7 +90,7 @@ const SESSION_COOKIE = "lf_session";
 const SESSION_DAYS = 30;
 
 async function hmacKey(env: Env): Promise<CryptoKey> {
-  const material = await sha256Hex(`langflare-session:${env.ADMIN_PASSWORD ?? ""}`);
+  const material = await sha256Hex(`beetrace-session:${env.ADMIN_PASSWORD ?? ""}`);
   return crypto.subtle.importKey("raw", enc.encode(material), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
 }
 

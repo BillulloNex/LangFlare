@@ -9,6 +9,7 @@
 import type { Env } from "../env";
 import { decodeOtlpBody } from "../otlp/decode";
 import type { IngestMessage, Observation } from "../types";
+import { convertLangfuseBatch } from "./langfuse-batch";
 import { mapResourceSpans } from "./map";
 import { toArchiveRecord } from "./archive";
 import { embedAndIndex } from "../search/vectors";
@@ -39,12 +40,34 @@ function chunkBySize<T>(items: T[], size: (t: T) => number, max: number): T[][] 
 
 const obsSize = (o: Observation) => (o.input?.length ?? 0) + (o.output?.length ?? 0) + 4_000;
 
+async function embedCandidates(env: Env, projectId: string, toEmbed: EmbedCandidate[]): Promise<number> {
+  if (toEmbed.length === 0 || !env.AI || !env.VECTORS) return 0;
+  try {
+    const done = await embedAndIndex(env, projectId, toEmbed);
+    if (done.length > 0) await env.PROJECT.get(env.PROJECT.idFromName(projectId)).markEmbedded(done);
+    return done.length;
+  } catch (err) {
+    // Search is best effort; never fail ingestion because of it.
+    console.error("embedding failed", err);
+    return 0;
+  }
+}
+
+async function processLangfuseBatch(env: Env, msg: IngestMessage, text: string): Promise<{ spans: number; embedded: number }> {
+  const converted = convertLangfuseBatch(JSON.parse(text));
+  if (converted.observations.length === 0 && converted.traces.length === 0) return { spans: 0, embedded: 0 };
+  const store = env.PROJECT.get(env.PROJECT.idFromName(msg.projectId));
+  const result = await store.applyLangfuseBatch(msg.projectId, converted.observations, converted.traces);
+  return { spans: converted.observations.length, embedded: await embedCandidates(env, msg.projectId, result.embed) };
+}
+
 export async function processIngestMessage(env: Env, msg: IngestMessage): Promise<{ spans: number; embedded: number }> {
   const object = await env.RAW.get(msg.key);
   if (!object) {
     console.warn(`raw object missing: ${msg.key}`);
     return { spans: 0, embedded: 0 };
   }
+  if (msg.kind === "langfuse-batch") return processLangfuseBatch(env, msg, await object.text());
   const body = new Uint8Array(await object.arrayBuffer());
   const resourceSpans = await decodeOtlpBody(body, msg.contentType, msg.contentEncoding);
   const observations = mapResourceSpans(resourceSpans, {
@@ -68,18 +91,7 @@ export async function processIngestMessage(env: Env, msg: IngestMessage): Promis
     toEmbed.push(...result.embed);
   }
 
-  let embedded = 0;
-  if (toEmbed.length > 0 && env.AI && env.VECTORS) {
-    try {
-      const done = await embedAndIndex(env, msg.projectId, toEmbed);
-      if (done.length > 0) await store.markEmbedded(done);
-      embedded = done.length;
-    } catch (err) {
-      // Search is best effort; never fail ingestion because of it.
-      console.error("embedding failed", err);
-    }
-  }
-  return { spans: observations.length, embedded };
+  return { spans: observations.length, embedded: await embedCandidates(env, msg.projectId, toEmbed) };
 }
 
 export async function handleQueue(batch: MessageBatch<IngestMessage>, env: Env): Promise<void> {

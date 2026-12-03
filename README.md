@@ -1,4 +1,4 @@
-# LangFlare
+# BeeTrace
 
 LLM observability that runs entirely on Cloudflare. It tracks every token and dollar across your projects, plus your Claude organization's usage, and it accepts the same OTLP traffic Langfuse does. Existing Langfuse SDKs, Claude Code tracing and any OpenTelemetry exporter work after changing one URL.
 
@@ -45,7 +45,7 @@ Create a project in the dashboard (**Projects → New project**). You get a publ
 ## Claude organization usage
 
 - **Claude Console (API) and Claude Enterprise orgs**: set `ANTHROPIC_ADMIN_KEY`. Use an Admin API key for Console orgs, or a `read:analytics` key for Enterprise. A cron job syncs hourly buckets by model, workspace, API key, product and actor from the Usage and Cost Analytics API.
-- **Claude Team orgs** have no Admin API. Their Claude Code usage comes from Claude Code's own OTLP traces, sent to a LangFlare project as shown above.
+- **Claude Team orgs** have no Admin API. Their Claude Code usage comes from Claude Code's own OTLP traces, sent to a BeeTrace project as shown above.
 
 ## Configuration
 
@@ -69,6 +69,9 @@ pnpm --filter web dev  # dashboard on Vite, proxied to :8787
 ```
 
 ## Deploying
+
+The Cloudflare resources (Worker, D1 database, R2 bucket, queues and Vectorize index) still use the original `langflare` names.
+
 
 Pushes to `main` run tests and deploy through GitHub Actions. This needs the `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` repository secrets. One-time resources (already created for the production account):
 

@@ -1,5 +1,5 @@
 {
-  "name": "langflare",
+  "name": "beetrace",
   "version": "0.1.0",
   "private": true,
   "description": "Cloudflare-native LLM observability: OTLP traces, token and cost tracking, Claude org usage",

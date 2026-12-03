@@ -10,8 +10,9 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { intVar, type Env } from "../env";
-import { tokenBuckets } from "../pricing/prices";
-import type { Observation } from "../types";
+import type { ObservationPatch, TracePatch } from "../ingest/langfuse-batch";
+import { calculateCost, tokenBuckets } from "../pricing/prices";
+import type { Level, Observation, ObservationType } from "../types";
 import { fnv1a, pack, readableText, unpack, type PackedText } from "./codec";
 
 const HOUR = 3_600_000;
@@ -332,6 +333,95 @@ export class ProjectStore extends DurableObject<Env> {
     if ((await this.ctx.storage.getAlarm()) === null) {
       await this.ctx.storage.setAlarm(Date.now() + HOUR);
     }
+    return result;
+  }
+
+  /**
+   * Applies Langfuse batch-ingestion events: merges partial observation patches with stored
+   * observations (create + later update), fills trace-level fields (user, session, name,
+   * tags) onto observations so rollups attribute them, then ingests through the normal path.
+   */
+  async applyLangfuseBatch(projectId: string, patches: ObservationPatch[], tracePatches: TracePatch[]): Promise<IngestResult> {
+    if (!this.getMeta("project_id")) this.setMeta("project_id", projectId);
+    const traceFields = new Map<string, TracePatch>();
+    for (const t of tracePatches) traceFields.set(t.traceId, { ...traceFields.get(t.traceId), ...stripUndefined(t) });
+
+    // Merge patches for the same observation within this batch, in order.
+    const merged = new Map<string, ObservationPatch>();
+    for (const p of patches) {
+      const prev = merged.get(p.spanId);
+      merged.set(p.spanId, prev ? { ...p, fields: { ...prev.fields, ...stripUndefined(p.fields) } } : { ...p, fields: stripUndefined(p.fields) });
+    }
+
+    const now = Date.now();
+    const observations: Observation[] = [];
+    for (const p of merged.values()) {
+      const existing = await this.getObservation(p.spanId);
+      const base: Observation = existing ? rowToObservation(projectId, existing) : emptyObservation(projectId, p.spanId, p.traceId, now);
+      const f = p.fields;
+      const traceRow = this.sql.exec(`SELECT name, user_id, session_id, tags, environment FROM traces WHERE trace_id = ?`, p.traceId).toArray()[0];
+      const tp = traceFields.get(p.traceId);
+      const o: Observation = {
+        ...base,
+        traceId: p.traceId,
+        parentSpanId: f.parentSpanId !== undefined ? f.parentSpanId : base.parentSpanId,
+        name: f.name ?? base.name,
+        type: f.type ?? base.type,
+        startTime: f.startTime ?? base.startTime,
+        endTime: f.endTime !== undefined ? f.endTime : base.endTime,
+        completionStartTime: f.completionStartTime !== undefined ? f.completionStartTime : base.completionStartTime,
+        environment: f.environment ?? tp?.environment ?? base.environment,
+        version: f.version !== undefined ? f.version : base.version,
+        level: f.level ?? base.level,
+        statusMessage: f.statusMessage !== undefined ? f.statusMessage : base.statusMessage,
+        model: f.model !== undefined ? f.model : base.model,
+        modelParameters: f.modelParameters !== undefined ? f.modelParameters : base.modelParameters,
+        usage: f.usage ?? base.usage,
+        input: f.input !== undefined ? f.input : base.input,
+        output: f.output !== undefined ? f.output : base.output,
+        metadata: f.metadata ? { ...base.metadata, ...f.metadata } : base.metadata,
+        userId: base.userId ?? tp?.userId ?? ((traceRow?.user_id as string | null) ?? null),
+        sessionId: base.sessionId ?? tp?.sessionId ?? ((traceRow?.session_id as string | null) ?? null),
+        traceName: tp?.name ?? base.traceName,
+        tags: tp?.tags ?? base.tags,
+        traceInput: tp?.input ?? null,
+        traceOutput: tp?.output ?? null,
+        release: tp?.release ?? base.release,
+        isRoot: (f.parentSpanId !== undefined ? f.parentSpanId : base.parentSpanId) === null,
+        rawKey: "langfuse-batch",
+        ingestedAt: now,
+      };
+      const providedCost =
+        f.providedCost !== undefined ? f.providedCost : base.costSource === "provided" ? base.cost : null;
+      const priced = calculateCost({ model: o.model, usage: o.usage, providedCost, modelParameters: o.modelParameters, metadata: o.metadata });
+      o.cost = priced.cost;
+      o.costSource = priced.source;
+      o.pricingTier = priced.tier;
+      o.totalCost = priced.total;
+      o.totalTokens = o.usage.total ?? Object.entries(o.usage).reduce((s, [k, v]) => (k === "total" ? s : s + v), 0);
+      observations.push(o);
+    }
+
+    const result = observations.length > 0 ? await this.ingest(projectId, observations) : { inserted: 0, updated: 0, unchanged: 0, embed: [] };
+
+    // Trace-level fields (also for traces that have no observations yet).
+    this.ctx.storage.transactionSync(() => {
+      for (const [traceId, tp] of traceFields) {
+        const cache = new Map<string, TraceRow>();
+        const t = this.loadTrace(traceId, cache);
+        if (tp.name) t.name = tp.name;
+        if (tp.userId) t.user_id = tp.userId;
+        if (tp.sessionId) t.session_id = tp.sessionId;
+        if (tp.environment) t.environment = tp.environment;
+        if (tp.release) t.release = tp.release;
+        for (const tag of tp.tags ?? []) if (!t.tags.includes(tag)) t.tags.push(tag);
+        if (tp.input) t.input_preview = tp.input.slice(0, PREVIEW_CHARS);
+        if (tp.output) t.output_preview = tp.output.slice(0, PREVIEW_CHARS);
+        if (!Number.isFinite(t.start_ms) && tp.timestamp) t.start_ms = tp.timestamp;
+        if (t.end_ms === 0 && tp.timestamp) t.end_ms = tp.timestamp;
+        this.writeTrace(t);
+      }
+    });
     return result;
   }
 
@@ -808,4 +898,93 @@ export class ProjectStore extends DurableObject<Env> {
 
     await this.ctx.storage.setAlarm(now + (more ? 60_000 : 6 * HOUR));
   }
+}
+
+function stripUndefined<T extends object>(o: T): T {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
+}
+
+function emptyObservation(projectId: string, spanId: string, traceId: string, now: number): Observation {
+  return {
+    projectId,
+    traceId,
+    spanId,
+    parentSpanId: null,
+    name: "unnamed",
+    type: "SPAN",
+    startTime: now,
+    endTime: null,
+    completionStartTime: null,
+    environment: "default",
+    release: null,
+    version: null,
+    traceName: null,
+    userId: null,
+    sessionId: null,
+    tags: [],
+    level: "DEFAULT",
+    statusMessage: null,
+    model: null,
+    modelParameters: null,
+    usage: {},
+    cost: {},
+    costSource: null,
+    pricingTier: null,
+    totalTokens: 0,
+    totalCost: 0,
+    input: null,
+    output: null,
+    traceInput: null,
+    traceOutput: null,
+    metadata: {},
+    serviceName: null,
+    scopeName: null,
+    sdkName: null,
+    isRoot: true,
+    rawKey: "langfuse-batch",
+    ingestedAt: now,
+  };
+}
+
+function rowToObservation(projectId: string, r: Row): Observation {
+  const s = (v: SqlStorageValue | undefined) => (v === null || v === undefined ? null : String(v));
+  return {
+    projectId,
+    traceId: String(r.trace_id),
+    spanId: String(r.span_id),
+    parentSpanId: s(r.parent_span_id),
+    name: String(r.name),
+    type: String(r.type) as ObservationType,
+    startTime: Number(r.start_ms),
+    endTime: r.end_ms === null ? null : Number(r.end_ms),
+    completionStartTime: r.completion_start_ms === null ? null : Number(r.completion_start_ms),
+    environment: String(r.environment),
+    release: s(r.release),
+    version: s(r.version),
+    traceName: s(r.trace_name),
+    userId: s(r.user_id),
+    sessionId: s(r.session_id),
+    tags: parseJson<string[]>(r.tags, []),
+    level: String(r.level) as Level,
+    statusMessage: s(r.status_message),
+    model: s(r.model),
+    modelParameters: parseJson<Record<string, unknown> | null>(r.model_parameters, null),
+    usage: parseJson<Record<string, number>>(r.usage, {}),
+    cost: parseJson<Record<string, number>>(r.cost, {}),
+    costSource: (s(r.cost_source) as Observation["costSource"]) ?? null,
+    pricingTier: s(r.pricing_tier),
+    totalTokens: Number(r.total_tokens),
+    totalCost: Number(r.total_cost),
+    input: s(r.input),
+    output: s(r.output),
+    traceInput: null,
+    traceOutput: null,
+    metadata: parseJson<Record<string, unknown>>(r.metadata, {}),
+    serviceName: s(r.service_name),
+    scopeName: s(r.scope_name),
+    sdkName: s(r.sdk_name),
+    isRoot: Number(r.is_root) === 1,
+    rawKey: s(r.raw_key) ?? "langfuse-batch",
+    ingestedAt: Number(r.ingested_ms),
+  };
 }

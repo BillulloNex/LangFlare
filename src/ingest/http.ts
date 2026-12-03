@@ -15,12 +15,12 @@ import type { IngestMessage } from "../types";
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 
-export function rawKey(projectId: string, now: Date, json: boolean): string {
+export function rawKey(projectId: string, now: Date, json: boolean, suffix = ""): string {
   const y = now.getUTCFullYear();
   const m = String(now.getUTCMonth() + 1).padStart(2, "0");
   const d = String(now.getUTCDate()).padStart(2, "0");
   const h = String(now.getUTCHours()).padStart(2, "0");
-  return `raw/${y}/${m}/${d}/${h}/${projectId}/${now.getTime()}-${randomToken(6)}.${json ? "json" : "pb"}`;
+  return `raw/${y}/${m}/${d}/${h}/${projectId}/${now.getTime()}-${randomToken(6)}${suffix}.${json ? "json" : "pb"}`;
 }
 
 function otlpResponse(c: Context, json: boolean, status: 200 | 400 | 401 | 413 | 415 = 200, message?: string) {
@@ -56,7 +56,43 @@ export async function handleOtlpTraces(c: Context<{ Bindings: Env }>): Promise<R
     httpMetadata: { contentType, contentEncoding: contentEncoding ?? undefined },
     customMetadata: { projectId },
   });
-  const message: IngestMessage = { projectId, key, contentType, contentEncoding, receivedAt: now.getTime() };
+  const message: IngestMessage = { kind: "otlp", projectId, key, contentType, contentEncoding, receivedAt: now.getTime() };
   await c.env.INGEST_QUEUE.send(message, { contentType: "json" });
   return otlpResponse(c, json);
+}
+
+/**
+ * Langfuse batch ingestion (POST /api/public/ingestion). Responds like Langfuse: 207 with a
+ * success entry per event id; the batch itself is processed asynchronously from the queue.
+ */
+export async function handleLangfuseIngestion(c: Context<{ Bindings: Env }>): Promise<Response> {
+  const projectId = await authenticateProject(c.env, c.req.header("authorization"));
+  if (!projectId) {
+    return c.json({ message: "Invalid credentials. Use HTTP Basic auth with your public and secret key." }, 401);
+  }
+  const text = await c.req.text();
+  if (text.length > MAX_BODY_BYTES) return c.json({ message: "payload too large" }, 413);
+  let ids: string[];
+  try {
+    const parsed = JSON.parse(text) as { batch?: { id?: unknown }[] };
+    if (!Array.isArray(parsed.batch)) return c.json({ message: "body must be { batch: [...] }" }, 400);
+    ids = parsed.batch.map((e) => (typeof e?.id === "string" ? e.id : ""));
+  } catch {
+    return c.json({ message: "invalid JSON" }, 400);
+  }
+  if (ids.length > 0) {
+    const now = new Date();
+    const key = rawKey(projectId, now, true, ".langfuse");
+    await c.env.RAW.put(key, text, { httpMetadata: { contentType: "application/json" }, customMetadata: { projectId } });
+    const message: IngestMessage = {
+      kind: "langfuse-batch",
+      projectId,
+      key,
+      contentType: "application/json",
+      contentEncoding: null,
+      receivedAt: now.getTime(),
+    };
+    await c.env.INGEST_QUEUE.send(message, { contentType: "json" });
+  }
+  return c.json({ successes: ids.map((id) => ({ id, status: 201 })), errors: [] }, 207);
 }

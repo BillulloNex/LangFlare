@@ -1,5 +1,5 @@
 /**
- * Maps decoded OTLP spans to LangFlare observations.
+ * Maps decoded OTLP spans to BeeTrace observations.
  *
  * Attribute precedence follows Langfuse's OTel ingestion so existing instrumentation
  * (Langfuse SDKs, Claude Code tracing, OpenLLMetry, OpenInference, Vercel AI SDK,

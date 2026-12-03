@@ -2,7 +2,7 @@
  * Minimal, dependency-free protobuf decoder for OTLP trace export requests
  * (opentelemetry/proto/collector/trace/v1/trace_service.proto).
  *
- * Only the fields LangFlare uses are decoded; everything else is skipped by wire type,
+ * Only the fields BeeTrace uses are decoded; everything else is skipped by wire type,
  * so newer OTLP versions with extra fields still decode.
  */
 import type { Attributes, OtlpEvent, OtlpResourceSpans, OtlpScope, OtlpScopeSpans, OtlpSpan } from "./types";

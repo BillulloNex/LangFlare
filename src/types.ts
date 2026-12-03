@@ -25,7 +25,7 @@ export const OBSERVATION_TYPES: ReadonlySet<string> = new Set<ObservationType>([
 
 export type Level = "DEBUG" | "DEFAULT" | "WARNING" | "ERROR";
 
-/** One normalized span, the unit LangFlare stores, prices and aggregates. */
+/** One normalized span, the unit BeeTrace stores, prices and aggregates. */
 export interface Observation {
   projectId: string;
   traceId: string;
@@ -85,6 +85,8 @@ export interface TokenBuckets {
 }
 
 export interface IngestMessage {
+  /** Payload format; absent means OTLP (messages queued before batch ingestion existed). */
+  kind?: "otlp" | "langfuse-batch";
   projectId: string;
   key: string;
   contentType: string;

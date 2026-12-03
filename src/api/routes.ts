@@ -12,6 +12,7 @@ import {
 } from "../auth";
 import type { Env } from "../env";
 import { semanticSearch } from "../search/vectors";
+import { forgetCustomModels } from "../pricing/custom";
 import { syncAnthropicUsage } from "../sync/anthropic";
 
 type App = { Bindings: Env };
@@ -176,6 +177,45 @@ api.delete("/api/projects/:id/keys/:publicKey", async (c) => {
     .bind(publicKey, c.req.param("id"))
     .run();
   forgetKey(publicKey);
+  return c.json({ ok: true });
+});
+
+// ------------------------------------------------------------------ custom model prices
+
+api.get("/api/projects/:id/models", async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, project_id, model_name, match_pattern, tiers, source, created_at FROM model_prices
+     WHERE project_id = ? OR project_id IS NULL ORDER BY model_name`,
+  )
+    .bind(c.req.param("id"))
+    .all<Row>();
+  return c.json({ data: results.map((r) => ({ ...r, tiers: JSON.parse(String(r.tiers)) })) });
+});
+
+api.post("/api/projects/:id/models", async (c) => {
+  const body = await c.req
+    .json<{ modelName?: string; matchPattern?: string; prices?: Record<string, number> }>()
+    .catch(() => ({}) as Record<string, never>);
+  if (!body.modelName || !body.prices || Object.keys(body.prices).length === 0) {
+    return c.json({ error: "modelName and prices are required" }, 400);
+  }
+  const pattern = body.matchPattern || `(?i)^${body.modelName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
+  const tiers = [{ name: "Standard", isDefault: true, priority: 0, conditions: [], prices: body.prices }];
+  const id = `mdl_${randomToken(8)}`;
+  await c.env.DB.prepare(
+    `INSERT INTO model_prices (id, project_id, model_name, match_pattern, tiers, source, created_at) VALUES (?, ?, ?, ?, ?, 'manual', ?)`,
+  )
+    .bind(id, c.req.param("id"), body.modelName, pattern, JSON.stringify(tiers), Date.now())
+    .run();
+  forgetCustomModels(c.req.param("id"));
+  return c.json({ id }, 201);
+});
+
+api.delete("/api/projects/:id/models/:modelId", async (c) => {
+  await c.env.DB.prepare(`DELETE FROM model_prices WHERE id = ? AND project_id = ?`)
+    .bind(c.req.param("modelId"), c.req.param("id"))
+    .run();
+  forgetCustomModels(c.req.param("id"));
   return c.json({ ok: true });
 });
 

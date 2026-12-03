@@ -201,6 +201,16 @@ export interface Project {
   stats: ProjectStats | null;
 }
 
+export interface CustomModel {
+  id: string;
+  project_id: string | null;
+  model_name: string;
+  match_pattern: string;
+  tiers: { name: string; isDefault: boolean; priority: number; prices: Record<string, number> }[];
+  source: string | null;
+  created_at: number;
+}
+
 export interface NewKeys {
   publicKey: string;
   secretKey: string;
@@ -244,6 +254,9 @@ export const api = {
   renameProject: (id: string, name: string) =>
     request<{ ok: boolean }>("PATCH", `/api/projects/${encodeURIComponent(id)}`, { name }),
   createKey: (id: string) => request<NewKeys>("POST", `/api/projects/${encodeURIComponent(id)}/keys`),
+  models: (id: string) => request<{ data: CustomModel[] }>("GET", `/api/projects/${encodeURIComponent(id)}/models`),
+  deleteModel: (id: string, modelId: string) =>
+    request<{ ok: boolean }>("DELETE", `/api/projects/${encodeURIComponent(id)}/models/${encodeURIComponent(modelId)}`),
   revokeKey: (id: string, publicKey: string) =>
     request<{ ok: boolean }>(
       "DELETE",

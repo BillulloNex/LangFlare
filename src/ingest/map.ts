@@ -5,7 +5,7 @@
  * (Langfuse SDKs, Claude Code tracing, OpenLLMetry, OpenInference, Vercel AI SDK,
  * GenAI semantic conventions) lands with the same model, usage, cost and I/O.
  */
-import { calculateCost } from "../pricing/prices";
+import { calculateCost, type ModelPrice } from "../pricing/prices";
 import type { Attributes, OtlpResourceSpans, OtlpSpan } from "../otlp/types";
 import { STATUS_ERROR } from "../otlp/types";
 import { OBSERVATION_TYPES, type Level, type Observation, type ObservationType } from "../types";
@@ -375,6 +375,8 @@ function buildMetadata(attrs: Attributes, resource: Attributes, scopeName: strin
 }
 
 export interface MapContext {
+  /** Project-specific model prices, checked before the built-in list. */
+  customModels?: ModelPrice[];
   projectId: string;
   rawKey: string;
   ingestedAt: number;
@@ -426,6 +428,7 @@ export function mapSpan(
     providedCost: extractProvidedCost(attrs),
     modelParameters,
     metadata,
+    custom: ctx.customModels,
   });
 
   const usageTotal = usage.total ?? Object.entries(usage).reduce((s, [k, v]) => (k === "total" ? s : s + v), 0);

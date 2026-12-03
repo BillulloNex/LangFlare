@@ -11,7 +11,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { intVar, type Env } from "../env";
 import type { ObservationPatch, TracePatch } from "../ingest/langfuse-batch";
-import { calculateCost, tokenBuckets } from "../pricing/prices";
+import { calculateCost, tokenBuckets, type ModelPrice } from "../pricing/prices";
 import type { Level, Observation, ObservationType } from "../types";
 import { fnv1a, pack, readableText, unpack, type PackedText } from "./codec";
 
@@ -341,7 +341,12 @@ export class ProjectStore extends DurableObject<Env> {
    * observations (create + later update), fills trace-level fields (user, session, name,
    * tags) onto observations so rollups attribute them, then ingests through the normal path.
    */
-  async applyLangfuseBatch(projectId: string, patches: ObservationPatch[], tracePatches: TracePatch[]): Promise<IngestResult> {
+  async applyLangfuseBatch(
+    projectId: string,
+    patches: ObservationPatch[],
+    tracePatches: TracePatch[],
+    customModels: ModelPrice[] = [],
+  ): Promise<IngestResult> {
     if (!this.getMeta("project_id")) this.setMeta("project_id", projectId);
     const traceFields = new Map<string, TracePatch>();
     for (const t of tracePatches) traceFields.set(t.traceId, { ...traceFields.get(t.traceId), ...stripUndefined(t) });
@@ -393,7 +398,14 @@ export class ProjectStore extends DurableObject<Env> {
       };
       const providedCost =
         f.providedCost !== undefined ? f.providedCost : base.costSource === "provided" ? base.cost : null;
-      const priced = calculateCost({ model: o.model, usage: o.usage, providedCost, modelParameters: o.modelParameters, metadata: o.metadata });
+      const priced = calculateCost({
+        model: o.model,
+        usage: o.usage,
+        providedCost,
+        modelParameters: o.modelParameters,
+        metadata: o.metadata,
+        custom: customModels,
+      });
       o.cost = priced.cost;
       o.costSource = priced.source;
       o.pricingTier = priced.tier;

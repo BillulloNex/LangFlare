@@ -176,3 +176,29 @@ describe("pricing helpers", () => {
     ).toEqual({ input: 10, output: 5, cacheRead: 100, cacheWrite: 40, reasoning: 3, other: 0, total: 158 });
   });
 });
+
+describe("custom model prices", () => {
+  const custom = [
+    {
+      modelName: "gemini-3.8-flash-high",
+      matchPattern: "(?i)gemini-3\\.8-flash-high",
+      pricingTiers: [{ name: "Standard", isDefault: true, priority: 0, conditions: [], prices: { input: 5e-7, output: 3e-6 } }],
+    },
+    {
+      modelName: "claude-opus-5-5",
+      matchPattern: "(?i)^claude-opus-5-5$",
+      pricingTiers: [{ name: "Negotiated", isDefault: true, priority: 0, conditions: [], prices: { input: 1e-6, output: 1e-6 } }],
+    },
+  ];
+
+  it("prices models only a project defines", () => {
+    const r = calculateCost({ model: "gemini-3.8-flash-high", usage: { input: 1000, output: 100 }, providedCost: null, modelParameters: null, metadata: null, custom });
+    expect(r.total).toBeCloseTo(1000 * 5e-7 + 100 * 3e-6, 12);
+  });
+
+  it("lets a project override a built-in price", () => {
+    const r = calculateCost({ model: "claude-opus-5-5", usage: { input: 1000, output: 1000 }, providedCost: null, modelParameters: null, metadata: null, custom });
+    expect(r.tier).toBe("Negotiated");
+    expect(r.total).toBeCloseTo(0.002, 12);
+  });
+});

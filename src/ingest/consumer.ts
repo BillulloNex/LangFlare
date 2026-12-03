@@ -9,6 +9,7 @@
 import type { Env } from "../env";
 import { decodeOtlpBody } from "../otlp/decode";
 import type { IngestMessage, Observation } from "../types";
+import { loadCustomModels } from "../pricing/custom";
 import { convertLangfuseBatch } from "./langfuse-batch";
 import { mapResourceSpans } from "./map";
 import { toArchiveRecord } from "./archive";
@@ -57,7 +58,8 @@ async function processLangfuseBatch(env: Env, msg: IngestMessage, text: string):
   const converted = convertLangfuseBatch(JSON.parse(text));
   if (converted.observations.length === 0 && converted.traces.length === 0) return { spans: 0, embedded: 0 };
   const store = env.PROJECT.get(env.PROJECT.idFromName(msg.projectId));
-  const result = await store.applyLangfuseBatch(msg.projectId, converted.observations, converted.traces);
+  const custom = await loadCustomModels(env, msg.projectId);
+  const result = await store.applyLangfuseBatch(msg.projectId, converted.observations, converted.traces, custom);
   return { spans: converted.observations.length, embedded: await embedCandidates(env, msg.projectId, result.embed) };
 }
 
@@ -71,6 +73,7 @@ export async function processIngestMessage(env: Env, msg: IngestMessage): Promis
   const body = new Uint8Array(await object.arrayBuffer());
   const resourceSpans = await decodeOtlpBody(body, msg.contentType, msg.contentEncoding);
   const observations = mapResourceSpans(resourceSpans, {
+    customModels: await loadCustomModels(env, msg.projectId),
     projectId: msg.projectId,
     rawKey: msg.key,
     ingestedAt: msg.receivedAt,

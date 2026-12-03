@@ -1,5 +1,5 @@
 import { PlusIcon } from "@heroicons/react/16/solid";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { api, type ApiKey, type NewKeys } from "../api";
 import { Badge } from "../catalyst/badge";
@@ -15,6 +15,12 @@ import { NewKeysDialog } from "../components/keys";
 import { useProject } from "../components/layout";
 import { CopyButton, LoadingState } from "../components/ui";
 import { fmtBytes, fmtNum, fmtRelative } from "../format";
+
+function perMillion(v: number | undefined): string {
+  if (v === undefined) return "–";
+  const m = v * 1e6;
+  return `$${m.toFixed(m < 1 ? 3 : 2)}`;
+}
 
 export function SettingsPage() {
   const { projectId, project } = useProject();
@@ -39,6 +45,12 @@ export function SettingsPage() {
       await refresh();
       setRevoking(null);
     },
+  });
+
+  const models = useQuery({ queryKey: ["models", projectId], queryFn: () => api.models(projectId) });
+  const deleteModel = useMutation({
+    mutationFn: (modelId: string) => api.deleteModel(projectId, modelId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["models", projectId] }),
   });
 
   if (!project) return <LoadingState />;
@@ -106,6 +118,66 @@ export function SettingsPage() {
             ))}
           </TableBody>
         </Table>
+      </section>
+
+      <Divider className="my-10" soft />
+
+      <section>
+        <div className="space-y-1">
+          <Subheading>Model prices</Subheading>
+          <Text>
+            Prices for models this project uses that aren't in the built-in list, or that override it. Shown per 1M
+            tokens.
+          </Text>
+        </div>
+        {models.data && models.data.data.length === 0 ? (
+          <Text className="mt-4">
+            No custom model prices. Built-in prices cover Anthropic, OpenAI, Google and most other providers.
+          </Text>
+        ) : (
+          <Table dense className="mt-4">
+            <TableHead>
+              <TableRow>
+                <TableHeader>Model</TableHeader>
+                <TableHeader>Match pattern</TableHeader>
+                <TableHeader className="text-right">Input</TableHeader>
+                <TableHeader className="text-right">Output</TableHeader>
+                <TableHeader className="text-right">Cache read</TableHeader>
+                <TableHeader className="text-right">
+                  <span className="sr-only">Actions</span>
+                </TableHeader>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {(models.data?.data ?? []).map((m) => {
+                const prices = (m.tiers.find((t) => t.isDefault) ?? m.tiers[0])?.prices ?? {};
+                return (
+                  <TableRow key={m.id}>
+                    <TableCell className="font-medium">
+                      {m.model_name}
+                      {m.tiers.length > 1 ? <Badge className="ml-2">{m.tiers.length} tiers</Badge> : null}
+                    </TableCell>
+                    <TableCell className="max-w-64 truncate font-mono text-xs text-zinc-500">{m.match_pattern}</TableCell>
+                    <TableCell className="text-right">{perMillion(prices.input ?? prices.input_tokens)}</TableCell>
+                    <TableCell className="text-right">{perMillion(prices.output ?? prices.output_tokens)}</TableCell>
+                    <TableCell className="text-right">
+                      {perMillion(prices.cache_read_input_tokens ?? prices.input_cache_read)}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      {m.project_id ? (
+                        <Button plain onClick={() => deleteModel.mutate(m.id)} disabled={deleteModel.isPending}>
+                          Delete
+                        </Button>
+                      ) : (
+                        <Badge>Global</Badge>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        )}
       </section>
 
       <Divider className="my-10" soft />

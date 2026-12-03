@@ -23,7 +23,7 @@ interface Tier {
   prices: Record<string, number>;
 }
 
-interface ModelPrice {
+export interface ModelPrice {
   modelName: string;
   matchPattern: string;
   pricingTiers: Tier[];
@@ -61,8 +61,31 @@ function models(): CompiledModel[] {
   return compiled;
 }
 
-export function findModel(modelName: string | null | undefined): CompiledModel | null {
+const customCompiled = new WeakMap<ModelPrice[], CompiledModel[]>();
+
+function compileCustom(custom: ModelPrice[]): CompiledModel[] {
+  let c = customCompiled.get(custom);
+  if (!c) {
+    c = [];
+    for (const m of custom) {
+      try {
+        c.push({ ...m, regex: compilePattern(m.matchPattern) });
+      } catch {
+        // invalid custom pattern: ignore
+      }
+    }
+    customCompiled.set(custom, c);
+  }
+  return c;
+}
+
+/** Custom (project) models win over the built-in list, as in Langfuse. */
+export function findModel(modelName: string | null | undefined, custom?: ModelPrice[]): CompiledModel | null {
   if (!modelName) return null;
+  if (custom && custom.length > 0) {
+    const hit = compileCustom(custom).find((m) => m.regex.test(modelName));
+    if (hit) return hit;
+  }
   const cached = matchCache.get(modelName);
   if (cached !== undefined) return cached;
   const found = models().find((m) => m.regex.test(modelName)) ?? null;
@@ -153,6 +176,7 @@ export function calculateCost(params: {
   providedCost: Record<string, number> | null;
   modelParameters: Record<string, unknown> | null;
   metadata: Record<string, unknown> | null;
+  custom?: ModelPrice[];
 }): CostResult {
   const provided = params.providedCost ?? {};
   const providedKeys = Object.keys(provided).filter((k) => Number.isFinite(provided[k]));
@@ -164,7 +188,7 @@ export function calculateCost(params: {
     return { cost, total, source: "provided", tier: null };
   }
 
-  const model = findModel(params.model);
+  const model = findModel(params.model, params.custom);
   if (!model) return { cost: {}, total: 0, source: null, tier: null };
   const tier = matchTier(model, params.usage, params.modelParameters, params.metadata);
   if (!tier) return { cost: {}, total: 0, source: null, tier: null };

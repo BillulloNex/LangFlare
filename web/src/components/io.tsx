@@ -107,7 +107,8 @@ function Thinking({ value }: { value: unknown }) {
 }
 
 function MessageBody({ m }: { m: Message }) {
-  const known = new Set(["role", "content", "tool_calls", "thinking", "reasoning", "name", "tool_call_id", "id"]);
+  const known = new Set(["role", "content", "tool_calls", "tool_results", "thinking", "reasoning", "name", "tool_call_id", "id"]);
+  const results = Array.isArray(m.tool_results) ? (m.tool_results as Record<string, unknown>[]) : [];
   const extra = Object.fromEntries(Object.entries(m).filter(([k]) => !known.has(k)));
   return (
     <div className="space-y-2 pl-1">
@@ -118,6 +119,15 @@ function MessageBody({ m }: { m: Message }) {
         <Part part={m.content} />
       ) : null}
       {Array.isArray(m.tool_calls) ? <ToolCalls calls={m.tool_calls} /> : null}
+      {results.map((r, i) => (
+        <div key={i} className="rounded-md bg-zinc-950/5 p-2 dark:bg-white/5">
+          <div className="mb-1 text-xs font-medium text-zinc-500">
+            Tool result{r.tool_name || r.name ? ` · ${String(r.tool_name ?? r.name)}` : ""}
+            {r.is_error ? " · error" : ""}
+          </div>
+          <Part part={r.content ?? r.output ?? r.result ?? ""} />
+        </div>
+      ))}
       {Object.keys(extra).length > 0 ? <Json value={extra} /> : null}
     </div>
   );
